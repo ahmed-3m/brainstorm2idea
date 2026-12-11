@@ -21,6 +21,12 @@
 
   A phrase-table test pins each of these, along with look-alikes that must stay quiet ("merges it with defaults", "merge them into a digest", "user key press", "the model keys off", "ships orders to customers", "commit messages", "push notifications").
 
+- **The check gate no longer passes TODO scaffolds.** A `TODO:` bullet in `## Goal`, `## Core flows` / `## Public API` or `## Out of scope` (any count, mixed with real content or not) is a hard error for that check (`goal: 1 TODO placeholder left (fill it in or delete it)`) and placeholders never count toward the bullet minimums; a `distilled:` value starting with `TODO` fails check 7 (`distilled: still a TODO placeholder`). Still 7 checks. `b2i init` now scaffolds `distilled: "TODO: one-line pitch for <name>"` (and only refuses to write a brief with non-placeholder errors), `init`/`dump` output is a draft that fails `check` until the TODOs are filled in (both say so), and `export` (every format) and `handoff` (both targets, `--dry-run` included) refuse placeholder briefs.
+- Thin content warns and costs score: a Goal or flow item with fewer than 3 words, or an `## Out of scope` item with fewer than 2 words (a backtick code span counts as one word), is not an error but warns `thin: "do it" is too short to build from; say who does what`. In `score`, thin Out of scope bullets no longer count toward the scope score ("- a" "- b" → 0/30) and any thin Goal/flow item costs 10 alignment points (floor 0); `categories.alignment.thinItems` (boolean) and `categories.scope.thinOutOfScope` (count) expose the evidence. Every spark seed and benchmark scenario keeps its score.
+
+### Fixed
+- `handoff` destroyed the editable brief: after a successful handoff the source was unlinked and only the frontmatter-less `PROTOTYPE.md` remained, so the brief could no longer be checked, scored or refined. The brief is now MOVED into the project — a verbatim, byte-identical copy (frontmatter included) is written to `<dir>/brief.md` before the source is removed, for both targets. An existing `<dir>/brief.md` is never overwritten (the source stays where it is, the handoff still exits 0, and the output says so); a failed copy also leaves the source untouched. The success output replaces "(source brief moved)" with the real destination (`brief:   <dir>/brief.md (moved from ./brief.md)`), and the `--json` payload gains an additive `briefPath` field with the new location (or the untouched source path).
+
 ## [v0.5.1] — 2026-10-23
 
 ### Fixed

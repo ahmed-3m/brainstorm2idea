@@ -45,6 +45,16 @@ function runB2i(args, env = {}, input = null, cwd = undefined) {
   };
 }
 
+// Fill an init TODO draft with minimal real content so it can pass check and
+// be scored (distilled + the three scaffolded sections).
+function fillInitDraft(md) {
+  return md
+    .replace(/^distilled: ".*"$/m, 'distilled: "Zero-config local utility prototype"')
+    .replace('- TODO: Define the primary user problem this prototype solves', '- Parse markdown into titled sections')
+    .replace('1. TODO: Smallest demoable flow (1-3 numbered items)', '1. parseSections(markdownText) splits the document into sections')
+    .replace('- TODO: Non-goals to exclude from the prototype milestone', '- Full CommonMark rendering');
+}
+
 describe('1. Frontmatter Parser & Section Extraction', () => {
   test('parses frontmatter and handles colon inside quoted strings', () => {
     const raw = `---
@@ -1008,16 +1018,24 @@ describe('6. CLI Command: init', () => {
     if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  test('b2i init generates a schema-valid brief that passes check', () => {
+  test('b2i init generates a TODO draft that fails check only on placeholders', () => {
     const target = join(TMP_DIR, 'init-brief.md');
     const res = runB2i(['init', 'my-app', '--output', target]);
     assert.equal(res.code, 0);
     assert.match(res.stdout, /Brainstorm2idea init — SUCCESS/);
+    assert.match(res.stdout, /draft:\s+this is a TODO scaffold; b2i check fails until the TODOs are filled in/);
     assert.ok(existsSync(target), 'init writes the brief to disk');
 
     const content = readFileSync(target, 'utf8');
     const valid = validateBrief(content);
-    assert.equal(valid.ok, true, `generated brief must pass 7/7 (${valid.errors.join(', ')})`);
+    assert.equal(valid.ok, false, 'a TODO draft must fail check');
+    assert.equal(valid.total, 7, 'still 7 checks, no new one');
+    assert.equal(valid.passed, 3, 'schema, name and template pass; goal, flows, out-of-scope and distilled fail');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    assert.match(content, /distilled: "TODO: one-line pitch for my-app"/);
     assert.equal(valid.meta.template, 'cli');
     assert.equal(valid.meta.name, 'my-app');
   });
@@ -1032,8 +1050,12 @@ describe('6. CLI Command: init', () => {
     assert.doesNotMatch(content, /## Core flows/, 'library briefs must not use Core flows');
 
     const valid = validateBrief(content);
-    assert.equal(valid.ok, true);
+    assert.equal(valid.ok, false, 'library init output is a TODO draft too');
     assert.equal(valid.meta.template, 'library');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i init library brief scores without an alignment penalty', () => {
@@ -1041,8 +1063,8 @@ describe('6. CLI Command: init', () => {
     const res = runB2i(['init', 'mylib', '--template', 'library', '--output', target]);
     assert.equal(res.code, 0);
 
-    const score = scoreBrief(readFileSync(target, 'utf8'));
-    assert.equal(score.ok, true);
+    const score = scoreBrief(fillInitDraft(readFileSync(target, 'utf8')));
+    assert.equal(score.ok, true, `filled draft must pass check (${score.notes?.join(', ')})`);
     assert.equal(
       score.tips.some((t) => t.includes('should describe exported functions/API')),
       false,
@@ -1093,7 +1115,12 @@ describe('6. CLI Command: init', () => {
       meta.distilled.includes('cool'),
       `distilled must retain the full name, got "${meta.distilled}"`
     );
-    assert.equal(validateBrief(content).ok, true, 'quoted names still produce a valid brief');
+    const valid = validateBrief(content);
+    assert.equal(valid.ok, false, 'quoted-name init output is still a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `quoted names still produce a schema-shaped draft (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i init preserves the H1 name verbatim (quotes included)', () => {
@@ -1113,13 +1140,18 @@ describe('6. CLI Command: init', () => {
     assert.equal(existsSync(target), false, 'no brief is written for a rejected name');
   });
 
-  test('b2i init output always passes the 7 check rules', () => {
+  test('b2i init output fails check only on TODO placeholders, for every template', () => {
     for (const template of VALID_TEMPLATES) {
       const target = join(TMP_DIR, `init-selfcheck-${template}.md`);
       const res = runB2i(['init', 'my-app', '--template', template, '--output', target]);
       assert.equal(res.code, 0, `init --template ${template} must succeed`);
       const valid = validateBrief(readFileSync(target, 'utf8'));
-      assert.equal(valid.ok, true, `init --template ${template} output must pass 7/7 (${valid.errors.join(', ')})`);
+      assert.equal(valid.total, 7, `init --template ${template}: still 7 checks`);
+      assert.equal(valid.ok, false, `init --template ${template} output is a TODO draft`);
+      assert.ok(
+        valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+        `init --template ${template} must fail only on placeholders (${valid.errors.join(', ')})`
+      );
     }
   });
 });
@@ -1134,14 +1166,20 @@ describe('7. CLI Command: dump', () => {
     if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  test('b2i dump reads stdin and emits a valid draft brief', () => {
+  test('b2i dump reads stdin and emits a draft brief that fails check on TODOs', () => {
     const res = runB2i(['dump', '-'], {}, 'Um, so I want to build a recipe box that saves recipes with tags and searches them offline.');
     assert.equal(res.code, 0);
     assert.match(res.stdout, /schema: b2i-brief@1/);
     assert.match(res.stdout, /# Draft Prototype/);
 
     const valid = validateBrief(res.stdout);
-    assert.equal(valid.ok, true, `dump output must pass 7/7 (${valid.errors.join(', ')})`);
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    // The distilled one-liner is real content extracted from the transcript.
+    assert.ok(!valid.errors.some((e) => e.startsWith('distilled:')));
   });
 
   test('b2i dump strips conversational filler from the distilled line', () => {
@@ -1165,7 +1203,13 @@ describe('7. CLI Command: dump', () => {
     const res = runB2i(['dump', '-', '--output', target], {}, 'Build a tool that tallies lines of code per file extension.');
     assert.equal(res.code, 0);
     assert.ok(existsSync(target), 'dump writes the draft to disk');
-    assert.equal(validateBrief(readFileSync(target, 'utf8')).ok, true);
+    assert.match(res.stdout, /draft:\s+this is a TODO scaffold; b2i check fails until the TODOs are filled in/);
+    const valid = validateBrief(readFileSync(target, 'utf8'));
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i dump exits 1 on a missing input file', () => {
@@ -1273,10 +1317,10 @@ distilled: Plant tracker web app
 - Track plant watering as well as generate plant care calendars.
 
 ## Core flows
-1. Tap watered
+1. Tap the plant's watered button
 
 ## Out of scope
-- Payments
+- Push notifications
 - User accounts
 
 ## Risks & assumptions
@@ -1671,8 +1715,13 @@ describe('13. Judgment: new sections survive handoff and export', () => {
       assert.equal(res.code, 0, res.all);
       const md = readFileSync(out, 'utf8');
       assert.match(md, /## Alternatives\n- TODO: /, `init --template ${template}`);
-      assert.equal(validateBrief(md).ok, true);
-      assert.equal(validateBrief(md).judgment.alternatives, 'thin');
+      const valid = validateBrief(md);
+      assert.equal(valid.ok, false, 'init output is a TODO draft');
+      assert.ok(
+        valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+        `only placeholder errors allowed (${valid.errors.join(', ')})`
+      );
+      assert.equal(valid.judgment.alternatives, 'thin');
     }
     const dump = runB2i(['dump', '-'], {}, 'A tool that renames photos by the date they were taken.');
     assert.equal(dump.code, 0, dump.all);
@@ -1791,7 +1840,7 @@ ${extra}`;
       template: 'cli',
       goal: '- Tail a JSON log file and group errors by service',
       flows: "1. Parse a line such as `parseLogLine('ts=1 svc=payments msg=\"payment failed\"')` into fields\n2. Print counts for svc=billing and level=error lines",
-      oos: '- Remote log shipping\n- Dashboards',
+      oos: '- Remote log shipping\n- Live dashboards and charts',
     });
     const res = scoreBrief(md);
     assert.deepEqual(res.categories.rabbitHoles.detected, []);
@@ -1856,7 +1905,7 @@ ${extra}`;
     const md = brief({
       goal: '- Run bring-one-take-one swaps',
       flows: '1. Donate a book',
-      oos: '- Coffee point-of-sale\n- Accounts',
+      oos: '- Coffee point-of-sale\n- Loyalty accounts and stamps',
       risks: '- ASSUMPTION: the physical café itself is not software-prototypeable; v0 targets its swap desk',
     });
     const res = scoreBrief(md);
@@ -1987,4 +2036,256 @@ describe('15. Judgment: trust-trigger phrase table', () => {
       assert.deepEqual(firing(phrase), []);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// The check gate: a TODO scaffold is a draft, not a brief. Placeholders in
+// Goal, flows, Out of scope or distilled fail check, so init/dump output,
+// export and handoff all refuse until the TODOs are filled in.
+// ---------------------------------------------------------------------------
+
+const draftWith = ({ goal, flows, oos, distilled } = {}) => `---
+schema: b2i-brief@1
+template: cli
+distilled: ${distilled ?? 'A real one-line pitch'}
+---
+# Placeholder Tests
+
+## Goal
+${goal ?? '- Track plant watering dates reliably'}
+
+## Core flows
+${flows ?? '1. Tap the watered button and see the next due date'}
+
+## Out of scope
+${oos ?? '- User accounts and authentication'}
+`;
+
+describe('16. TODO placeholder gate', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('a TODO placeholder in Goal, flows or Out of scope is a hard error', () => {
+    const cases = [
+      [{ goal: '- TODO: Define the primary user problem' }, 'goal: 1 TODO placeholder left (fill it in or delete it)'],
+      [{ flows: '1. TODO: Smallest demoable flow' }, 'flows: 1 TODO placeholder left (fill it in or delete it)'],
+      [{ oos: '- TODO: Non-goals to exclude' }, 'out-of-scope: 1 TODO placeholder left (fill it in or delete it)'],
+    ];
+    for (const [patch, expected] of cases) {
+      const res = validateBrief(draftWith(patch));
+      assert.equal(res.ok, false, JSON.stringify(patch));
+      assert.deepEqual(res.errors, [expected]);
+      assert.equal(res.total, 7, 'still 7 checks, no new one');
+      assert.equal(res.passed, 6);
+    }
+  });
+
+  test('multiple TODO placeholders are counted per section', () => {
+    const res = validateBrief(draftWith({ oos: '- TODO: Non-goal one\n- TODO: Non-goal two' }));
+    assert.deepEqual(res.errors, ['out-of-scope: 2 TODO placeholders left (fill it in or delete it)']);
+  });
+
+  test('a distilled one-liner starting with TODO fails check 7', () => {
+    const res = validateBrief(draftWith({ distilled: 'TODO: one-line pitch for the app' }));
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.errors, ['distilled: still a TODO placeholder']);
+  });
+
+  test('one real goal plus one TODO goal still fails', () => {
+    const res = validateBrief(draftWith({ goal: '- Track plant watering dates reliably\n- TODO: Define the secondary goal' }));
+    assert.equal(res.ok, false, 'a leftover placeholder fails the check even beside real content');
+    assert.deepEqual(res.errors, ['goal: 1 TODO placeholder left (fill it in or delete it)']);
+  });
+
+  test('TODO placeholders never count toward the bullet minimums', () => {
+    // Three TODO flows would pass the old "1-3 numbered items" rule.
+    const res = validateBrief(draftWith({ flows: '1. TODO: Flow one\n2. TODO: Flow two\n3. TODO: Flow three' }));
+    assert.deepEqual(res.errors, ['flows: 3 TODO placeholders left (fill it in or delete it)']);
+  });
+
+  test('export refuses a TODO draft in every format', () => {
+    const target = join(TMP_DIR, 'export-draft.md');
+    const init = runB2i(['init', 'demo-app', '--output', target]);
+    assert.equal(init.code, 0);
+    const draft = readFileSync(target, 'utf8');
+
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const res = runB2i(['export', target, '--format', format]);
+      assert.equal(res.code, 1, `--format ${format} must refuse a TODO draft`);
+      assert.match(res.all, /cannot export invalid brief/);
+      assert.match(res.all, /TODO placeholder/);
+    }
+    assert.throws(() => exportBrief(draft, { format: 'prompt' }), /TODO placeholder/);
+    assert.equal(existsSync(target), true, 'the draft is not consumed');
+  });
+
+  test('handoff refuses a TODO draft for both targets, dry runs included', () => {
+    const draft = join(TMP_DIR, 'handoff-draft.md');
+    const init = runB2i(['init', 'demo-app', '--output', draft]);
+    assert.equal(init.code, 0);
+
+    for (const target of ['i2p', 'raw']) {
+      for (const flags of [[], ['--dry-run']]) {
+        const res = runB2i(['handoff', join(TMP_DIR, 'refused'), '--target', target, '--brief', draft, '--i2p', MOCK_I2P, ...flags]);
+        assert.equal(res.code, 1, `--target ${target} ${flags.join(' ')} must refuse the draft`);
+        assert.match(res.all, /TODO placeholder/);
+        assert.match(res.all, /Handoff aborted/);
+      }
+    }
+    assert.ok(existsSync(draft), 'the draft is never consumed');
+    assert.equal(existsSync(join(TMP_DIR, 'refused')), false, 'nothing is scaffolded');
+  });
+});
+
+describe('17. Thin content', () => {
+  const NONSENSE = `---
+schema: b2i-brief@1
+template: cli
+distilled: Nonsense brief with real words
+---
+# Nonsense
+
+## Goal
+- things
+
+## Core flows
+1. do it
+
+## Out of scope
+- a
+- b
+
+## Risks & assumptions
+- RISK: c
+`;
+
+  test('thin items warn but never fail check', () => {
+    const res = validateBrief(NONSENSE);
+    assert.equal(res.ok, true, 'thin content is a warning, not an error');
+    assert.equal(res.passed, 7);
+    assert.ok(res.warnings.includes('thin: "things" is too short to build from; say who does what'));
+    assert.ok(res.warnings.includes('thin: "do it" is too short to build from; say who does what'));
+    assert.ok(res.warnings.includes('thin: "a" is too short to cut scope; say what is excluded'));
+    assert.ok(res.warnings.includes('thin: "b" is too short to cut scope; say what is excluded'));
+  });
+
+  test('a backtick code span counts as one word, so a bare span is thin', () => {
+    const res = validateBrief(draftWith({ flows: '1. `deploy(target)`' }));
+    assert.ok(res.warnings.some((w) => w.startsWith('thin: "`deploy(target)`" is too short to build from')));
+    // A code span beside real words is not thin.
+    const ok = validateBrief(draftWith({ flows: '1. Run `deploy(target)` against the staging build' }));
+    assert.ok(!ok.warnings.some((w) => w.startsWith('thin:')));
+  });
+
+  test('the nonsense brief scores at most 60', () => {
+    const res = scoreBrief(NONSENSE);
+    assert.equal(res.ok, true);
+    assert.ok(res.score <= 60, `nonsense brief scored ${res.score}`);
+    assert.equal(res.breakdown.scope, 0, 'thin Out of scope bullets never count toward the scope score');
+    assert.equal(res.categories.scope.thinOutOfScope, 2);
+    assert.equal(res.categories.scope.outOfScopeBullets, 2, 'existing key keeps the raw bullet count');
+    assert.equal(res.categories.alignment.thinItems, true);
+  });
+
+  test('a solid brief has no thin warnings and full categories keys', () => {
+    const res = scoreBrief(readFileSync(join(FIXTURES_DIR, 'devloop-fixed.md'), 'utf8'));
+    assert.equal(res.score, 100);
+    assert.equal(res.categories.alignment.thinItems, false);
+    assert.equal(res.categories.scope.thinOutOfScope, 0);
+  });
+});
+
+describe('18. Handoff moves the brief into the project', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('the brief lands in <dir>/brief.md byte-identical, for both targets', () => {
+    for (const target of ['i2p', 'raw']) {
+      const dir = join(TMP_DIR, `moved-${target}`);
+      const brief = join(TMP_DIR, `brief-${target}.md`);
+      copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+      const original = readFileSync(brief);
+
+      const res = runB2i(['handoff', dir, '--target', target, '--brief', brief, '--i2p', MOCK_I2P]);
+      assert.equal(res.code, 0, `${target}: ${res.all}`);
+      assert.equal(existsSync(brief), false, `${target}: the source is removed after the move`);
+      const moved = join(dir, 'brief.md');
+      assert.ok(existsSync(moved), `${target}: <dir>/brief.md is written`);
+      assert.ok(readFileSync(moved).equals(original), `${target}: the copy is byte-identical, frontmatter included`);
+      assert.equal(validateBrief(readFileSync(moved, 'utf8')).ok, true, `${target}: the moved brief still passes check`);
+      assert.match(res.stdout, /brief:\s+[^\n]*brief\.md \(moved from /, `${target}: the output names the destination`);
+    }
+  });
+
+  test('handoff --json reports briefPath with the new location', () => {
+    const dir = join(TMP_DIR, 'json-moved');
+    const brief = join(TMP_DIR, 'json-brief.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+    const res = runB2i(['handoff', dir, '--target', 'raw', '--brief', brief, '--json']);
+    assert.equal(res.code, 0, res.all);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.briefPath, join(dir, 'brief.md'));
+    assert.equal(existsSync(parsed.briefPath), true);
+  });
+
+  test('an existing <dir>/brief.md is never overwritten and the source stays', () => {
+    // Raw target
+    const dir = join(TMP_DIR, 'occupied-raw');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'brief.md'), 'a pre-existing brief\n');
+    const brief = join(TMP_DIR, 'occupied-brief.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+    const original = readFileSync(brief);
+
+    const res = runB2i(['handoff', dir, '--target', 'raw', '--brief', brief]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(brief), 'the source brief is left in place');
+    assert.ok(readFileSync(brief).equals(original), 'the source brief is untouched');
+    assert.equal(readFileSync(join(dir, 'brief.md'), 'utf8'), 'a pre-existing brief\n', 'never overwritten');
+    assert.ok(existsSync(join(dir, 'PROTOTYPE.md')), 'the rest of the handoff still succeeded');
+    assert.match(res.stdout, /brief\.md already exists — source brief left at/);
+
+    // i2p target via a custom command (the only i2p path allowed into a
+    // non-empty dir): same rule, and --json points at the untouched source.
+    const i2pDir = join(TMP_DIR, 'occupied-i2p');
+    mkdirSync(i2pDir, { recursive: true });
+    writeFileSync(join(i2pDir, 'brief.md'), 'a pre-existing brief\n');
+    const shim = join(TMP_DIR, 'scaffold-shim.mjs');
+    writeFileSync(shim, `import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+const dir = resolve(process.cwd(), process.argv[2]);
+mkdirSync(dir, { recursive: true });
+writeFileSync(join(dir, 'PROTOTYPE.md'), '# Prototype spec\\n\\n## Goal\\n-\\n\\n## Core flows\\n1.\\n\\n## Out of scope\\n-\\n');
+`);
+    const i2pBrief = join(TMP_DIR, 'occupied-brief-i2p.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), i2pBrief);
+    const resI2p = runB2i(['handoff', i2pDir, '--brief', i2pBrief, '--json'], { B2I_HANDOFF_CMD: `node ${shim}` });
+    assert.equal(resI2p.code, 0, resI2p.all);
+    assert.ok(existsSync(i2pBrief), 'i2p: the source brief is left in place');
+    assert.equal(readFileSync(join(i2pDir, 'brief.md'), 'utf8'), 'a pre-existing brief\n');
+    assert.equal(JSON.parse(resI2p.stdout).briefPath, i2pBrief, '--json points at the untouched source');
+  });
+
+  test('dry runs never move the brief', () => {
+    for (const target of ['i2p', 'raw']) {
+      const brief = join(TMP_DIR, `dry-brief-${target}.md`);
+      copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+      const res = runB2i(['handoff', join(TMP_DIR, `dry-${target}`), '--target', target, '--brief', brief, '--i2p', MOCK_I2P, '--dry-run']);
+      assert.equal(res.code, 0, res.all);
+      assert.ok(existsSync(brief), `${target}: the brief is untouched by a dry run`);
+    }
+  });
 });

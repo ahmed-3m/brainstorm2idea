@@ -669,7 +669,7 @@ distilled: Mobile-first task manager
 
 ## Core flows
 1. Build native iOS and Android app
-2. Sync via push notifications
+2. Sync data over the local network
 
 ## Out of scope
 - Web fallback
@@ -1094,6 +1094,31 @@ describe('6. CLI Command: init', () => {
     assert.equal(res.code, 1);
     assert.match(res.all, /brief already exists/);
     assert.equal(readFileSync(target, 'utf8'), 'existing content', 'existing file is untouched');
+  });
+
+  test('b2i init twice without --force fails and keeps the file; --force overwrites', () => {
+    const target = join(TMP_DIR, 'force-brief.md');
+    const first = runB2i(['init', 'my-app', '--output', target]);
+    assert.equal(first.code, 0, first.all);
+    const draft = readFileSync(target, 'utf8');
+
+    // A second init without --force refuses — same wording as spark and dump —
+    // and leaves the existing brief exactly as it was.
+    const second = runB2i(['init', 'my-app', '--output', target]);
+    assert.equal(second.code, 1);
+    assert.match(second.all, /brief already exists.*pass --force to overwrite it/);
+    assert.equal(readFileSync(target, 'utf8'), draft, 'the file is untouched without --force');
+
+    // With --force the scaffold replaces the existing brief.
+    const forced = runB2i(['init', 'other-app', '--output', target, '--force']);
+    assert.equal(forced.code, 0, forced.all);
+    const overwritten = readFileSync(target, 'utf8');
+    assert.notEqual(overwritten, draft, 'the brief was overwritten');
+    assert.match(overwritten, /^schema: b2i-brief@1/m);
+    assert.match(overwritten, /# other-app/);
+    const valid = validateBrief(overwritten);
+    assert.equal(valid.ok, false, 'still a TODO draft');
+    assert.ok(valid.errors.every((e) => /TODO placeholder/.test(e)), 'schema-shaped after --force');
   });
 
   test('b2i init --json outputs a machine-readable payload', () => {
@@ -3077,5 +3102,385 @@ describe('24. --output creates missing parent directories', () => {
     const dumpRes = runB2i(['dump', '-', '--output', target], {}, 'I want a tool that counts words in a file.');
     assert.equal(dumpRes.code, 1);
     assert.match(dumpRes.all, /brief already exists/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Nested sub-bullets: in Goal, Core flows and Out of scope, only TOP-LEVEL
+// items are items. A deeper-indented bullet or numbered line is a sub-note of
+// the item above it — ignored by counting (caps, minimums, TODO gate, thin
+// checks, score) and never an error. The top level is the smallest
+// indentation among the section's list lines, so a list indented as a whole
+// still works.
+// ---------------------------------------------------------------------------
+
+describe('25. Nested sub-bullets are sub-notes, not items', () => {
+  test('pass-nested-subbullets.md: 3 goals and 2 flows, each with a sub-note, pass 7/7 and score', () => {
+    const content = readFileSync(join(FIXTURES_DIR, 'pass-nested-subbullets.md'), 'utf8');
+    const res = validateBrief(content);
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.passed, 7);
+    // Sub-notes are never errors or thin items; only the optional-section
+    // judgment notices (no ## Alternatives here) may warn.
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('thin:') || /^demo:|^first test:|^goal:|^flows:|^out-of-scope:/.test(w)),
+      JSON.stringify(res.warnings)
+    );
+
+    const sc = scoreBrief(content);
+    assert.equal(sc.ok, true);
+    assert.equal(sc.score, 100, JSON.stringify(sc));
+    assert.equal(sc.categories.alignment.thinItems, false, 'sub-notes are never thin items');
+  });
+
+  test('a whole-list-indented Goal still counts correctly', () => {
+    const three = validateBrief(draftWith({ goal: '  - One goal line\n  - Two goal line\n  - Three goal line' }));
+    assert.equal(three.ok, true, JSON.stringify(three.errors));
+
+    // Four top-level goals still fail, indented or not.
+    const four = validateBrief(draftWith({ goal: '  - One goal line\n  - Two goal line\n  - Three goal line\n  - Four goal line' }));
+    assert.equal(four.ok, false);
+    assert.ok(four.errors.some((e) => e.includes('goal: 4 bullets, max 3')), four.errors.join('; '));
+  });
+
+  test('sub-notes under Goal, flows and Out of scope never count toward the caps', () => {
+    const res = validateBrief(draftWith({
+      goal: '- Track watering dates for my plants\n  - one line per plant',
+      flows: '1. Tap the watered button\n   - resets the interval timer\n2. View the list of plants\n   - badges for overdue plants\n3. Add a plant\n   - name and interval in days',
+      oos: '- User accounts and auth\n  - of every kind\n- Cloud storage\n  - of every kind',
+    }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+
+    const sc = scoreBrief(draftWith({
+      goal: '- Track watering dates for my plants',
+      oos: '- User accounts and auth\n  - detail\n- Cloud storage\n  - detail\n- Native mobile apps\n- Push delivery',
+    }));
+    assert.equal(sc.categories.scope.outOfScopeBullets, 4, 'only top-level bullets are non-goals');
+  });
+
+  test('a deeper-indented numbered line under a Goal bullet is a sub-note too', () => {
+    const res = validateBrief(draftWith({ goal: '- Track watering dates\n  1. shown as a total\n- See the next due date' }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+  });
+
+  test('thin checks skip sub-notes: only top-level items are checked', () => {
+    const res = validateBrief(draftWith({
+      goal: '- Track watering dates for my plants\n  - x',
+      flows: '1. Tap the watered button\n   - y',
+      oos: '- User accounts and auth\n  - z',
+    }));
+    assert.equal(res.ok, true);
+    assert.ok(!res.warnings.some((w) => w.startsWith('thin:')), JSON.stringify(res.warnings));
+  });
+
+  test('a sub-note under a TODO item does not make that item filled', () => {
+    const md = repoRank('## Demo\n- TODO: Done when: <what you can see when the prototype works>\n  - I can see the sorted table\n\n');
+    const res = validateBrief(md);
+    assert.equal(res.judgment.demo, 'missing');
+    assert.ok(!res.warnings.some((w) => w.startsWith('demo:')), JSON.stringify(res.warnings));
+    // An unfilled section is never exported, sub-note included.
+    assert.ok(!exportBrief(md, { format: 'prompt' }).includes('I can see the sorted table'));
+    assert.deepEqual(JSON.parse(exportBrief(md, { format: 'json' })).demo, []);
+  });
+
+  test('a TODO sub-note under a real Goal item is not a placeholder error', () => {
+    const res = validateBrief(draftWith({ goal: '- Track watering dates\n  - TODO: refine wording later' }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// template: none is a non-software brief: --format prompt and --format issues
+// refuse it (one line, exit 1); the PRD omits Technical Architecture and keeps
+// gapless numbering; JSON is unchanged.
+// ---------------------------------------------------------------------------
+
+const RICH_NONE = `---
+schema: b2i-brief@1
+template: none
+distilled: Concept for a neighborhood book swap cafe with weekly events
+---
+# Book Swap Cafe
+
+## Goal
+- Define the membership and swap-token model for the cafe
+- Outline the weekly event schedule
+
+## Core flows
+1. Visitor swaps a book for a token
+2. Visitor browses shelves and takes a book home
+
+## Out of scope
+- Point-of-sale hardware and payment processing
+- A custom mobile app
+
+## Risks & assumptions
+- ASSUMPTION: a paper stamp card suffices for tokens
+- RISK: commercial lease terms in Berlin
+
+## Notes
+- Brief-only mode: no software to build
+
+## Alternatives
+- Book club: meets monthly. Differs by: no swapping, no cafe
+- Public library: lends books. Differs by: no tokens, no events
+
+## Demo
+- Done when: the swap-token rules fit one page
+
+## First test
+- Test: ask 10 neighbors if they would swap books monthly. Kill if: fewer than 3 say yes
+`;
+
+describe('26. template: none export routing', () => {
+  const REFUSAL = 'export: template none is a non-software brief; use --format prd or --format json';
+
+  test('prompt and issues refuse a non-software brief with one line', () => {
+    for (const format of ['prompt', 'issues']) {
+      assert.throws(() => exportBrief(RICH_NONE, { format }), new RegExp(REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      const res = runB2i(['export', join(FIXTURES_DIR, 'none-template.md'), '--format', format]);
+      assert.equal(res.code, 1, `--format ${format} exits 1`);
+      assert.equal(res.stderr.trim(), `Brainstorm2idea export — FAIL\n  ${REFUSAL}`);
+    }
+  });
+
+  test('--json refusal reports the same error key as other export failures', () => {
+    // --json before --format keeps the requested format and the JSON error path.
+    const res = runB2i(['export', join(FIXTURES_DIR, 'none-template.md'), '--json', '--format', 'prompt']);
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error, REFUSAL);
+  });
+
+  test('prd omits Technical Architecture and renumbers without a gap', () => {
+    const out = exportBrief(RICH_NONE, { format: 'prd' });
+    assert.ok(!out.includes('Technical Architecture'), 'a non-software brief has no architecture section');
+    assert.match(out, /### 1\. Executive Summary & Problem/);
+    assert.match(out, /### 2\. Goals & Success Metrics/);
+    assert.match(out, /### 3\. Non-Goals \(Strictly Out of Scope\)/);
+    assert.match(out, /### 4\. Functional Requirements & Flows/);
+    assert.match(out, /### 5\. Assumptions & Risks/);
+    assert.match(out, /### 6\. Implementation Notes/);
+    assert.match(out, /### 7\. Alternatives \(Prior Art\)/);
+    assert.match(out, /### 8\. Demo \(Definition of Done\)/);
+    assert.match(out, /### 9\. First Test & Kill Criteria/);
+    assert.doesNotMatch(out, /### 10\./, 'numbering has no gap');
+    // A software brief keeps the architecture section at 5 (regression guard).
+    const web = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prd' });
+    assert.match(web, /### 5\. Technical Architecture \(CLI\)/);
+    assert.match(web, /### 6\. Assumptions & Risks/);
+  });
+
+  test('json is unchanged for a non-software brief', () => {
+    const json = JSON.parse(exportBrief(RICH_NONE, { format: 'json' }));
+    assert.equal(json.ok, true);
+    assert.equal(json.template, 'none');
+    assert.equal(json.goals.length, 2);
+    assert.equal(json.flows.length, 2);
+    assert.equal(json.outOfScope.length, 2);
+    for (const key of ['ok', 'name', 'goals', 'flows', 'outOfScope', 'risks', 'notes', 'alternatives', 'invariants', 'trust', 'demo', 'firstTest', 'score']) {
+      assert.ok(key in json, `existing key "${key}" is kept`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rabbit-hole phrase table for the modern traps: offline sync, real-time
+// collaboration, push notifications, maps/geo. Phrase-shaped and
+// word-bounded, so the everyday words stay quiet.
+// ---------------------------------------------------------------------------
+
+describe('27. Rabbit-hole phrase table: modern traps', () => {
+  const firing = (text) => [...new Set(RABBIT_HOLES.filter((rh) => rh.pattern.test(text)).map((rh) => rh.label))];
+
+  const FIRES = [
+    ['works offline-first with sync and conflict resolution', ['Offline sync']],
+    ['notes that sync across devices', ['Offline sync']],
+    ['two-way sync between phone and laptop', ['Offline sync']],
+    ['the shared document state is a CRDT', ['Offline sync']],
+    ['merging edits with operational transforms', ['Offline sync']],
+    ['a multi-user live collaborative editor', ['Real-time collaboration']],
+    ['real-time collaboration inside the team doc', ['Real-time collaboration']],
+    ['collaborative editing in one shared file', ['Real-time collaboration']],
+    ['live cursors for every participant', ['Real-time collaboration']],
+    ['multiplayer editing in the browser', ['Real-time collaboration']],
+    ['send push notifications when a task is due', ['Push notifications']],
+    ['a web push subscription prompt', ['Push notifications']],
+    ['APNs certificates expire yearly', ['Push notifications']],
+    ['FCM tokens for each device', ['Push notifications']],
+    ['geocoding the addresses into coordinates', ['Maps/geo']],
+    ['geofencing the delivery zone', ['Maps/geo']],
+    ['marker clustering at low zoom levels', ['Maps/geo']],
+    ['clustered markers on a city map', ['Maps/geo']],
+    ['serving map tiles from a CDN', ['Maps/geo']],
+    ['turn-by-turn navigation for cyclists', ['Maps/geo']],
+    ['a routing engine for bike paths', ['Maps/geo']],
+  ];
+
+  // Look-alikes built on the everyday words: bare "sync", "map",
+  // "notification(s)", "collaborate", "realtime" and "offline".
+  const QUIET = [
+    'sync my calendar with the config file',
+    'works offline as a CLI',
+    'an offline reading mode for the docs',
+    'map the data by category',
+    'a heatmap of the results',
+    'an email notification when the build breaks',
+    'a Slack notification for each release',
+    'the team likes to collaborate in the comments',
+    'a realtime latency dashboard',
+    'a real-time price chart',
+    'pushes the button for the user',
+    'route the requests to the right shard',
+    'edit the document alone',
+  ];
+
+  for (const [phrase, labels] of FIRES) {
+    test(`fires ${labels.join(' + ')}: "${phrase}"`, () => {
+      assert.deepEqual(firing(phrase), labels);
+    });
+  }
+
+  for (const phrase of QUIET) {
+    test(`stays quiet: "${phrase}"`, () => {
+      assert.deepEqual(firing(phrase), []);
+    });
+  }
+
+  test('a Goal bullet with offline-first and conflict resolution costs 15 and carries the tip', () => {
+    const sc = scoreBrief(draftWith({ goal: '- works offline-first with sync and conflict resolution' }));
+    assert.equal(sc.ok, true);
+    assert.deepEqual(sc.categories.rabbitHoles.detected.map((d) => d.label), ['Offline sync']);
+    assert.equal(sc.breakdown.rabbitHoles, 25, '40 - 15');
+    assert.ok(
+      sc.tips.some((t) => t.startsWith('⚠️ Detected Offline sync: single device with last-write-wins; no sync in v0 (-15 pts)')),
+      JSON.stringify(sc.tips)
+    );
+  });
+
+  test('an Out of scope bullet naming offline sync credits it as mitigated', () => {
+    const sc = scoreBrief(draftWith({
+      goal: '- Keep notes on one device with last-write-wins',
+      oos: '- Offline sync: no conflict resolution and no two-way sync in v0\n- Team features',
+    }));
+    assert.equal(sc.ok, true);
+    assert.equal(sc.breakdown.rabbitHoles, 40, 'a cut rabbit hole costs nothing');
+    assert.deepEqual(sc.categories.rabbitHoles.detected, []);
+    assert.deepEqual(sc.categories.rabbitHoles.mitigated, ['Offline sync']);
+    assert.ok(
+      sc.tips.some((t) => t === '✓ Mitigated Offline sync: explicitly marked in Out of scope'),
+      JSON.stringify(sc.tips)
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Grade words follow the letters: A (>=90) EXCELLENT, B (>=80) GOOD,
+// C and D (>=60) MODERATE, F (<60) HIGH RISK. Only the word changed; the
+// letter and the number are as before.
+// ---------------------------------------------------------------------------
+
+describe('28. Grade words agree with letters', () => {
+  test('75/100 reads Grade C - MODERATE, not GOOD', () => {
+    // one solid non-goal (15) + no rabbit holes (40) + no risks, lean notes (20)
+    const brief = `---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos in one table
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly downloads in one table
+
+## Core flows
+1. Fetch downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+`;
+    const sc = scoreBrief(brief);
+    assert.equal(sc.score, 75, JSON.stringify(sc.breakdown));
+    assert.equal(sc.letterGrade, 'C');
+    assert.equal(sc.grade, 'MODERATE');
+
+    const res = runB2i(['score', '-'], {}, brief);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /Doability 75\/100 \(Grade C - MODERATE\)/);
+  });
+
+  test('the word banding tracks the letters at every band', () => {
+    const cases = [
+      [repoRank(DEMO_SECTIONS), 100, 'A', 'EXCELLENT'],
+      [repoRank(DEMO_SECTIONS).replace('- Publishing anything to npm\n', ''), 85, 'B', 'GOOD'],
+      [`---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos in one table
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly downloads in one table
+
+## Core flows
+1. Fetch downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+`, 75, 'C', 'MODERATE'],
+      [`---
+schema: b2i-brief@1
+template: web
+distilled: Run tracker with a native app
+---
+# Run Tracker
+
+## Goal
+- Track my runs
+
+## Core flows
+1. Build the native iOS app
+
+## Out of scope
+- Web version
+
+## Risks & assumptions
+- RISK: battery drain on long runs
+
+## Notes
+- One
+- Two
+- Three
+- Four
+- Five
+- Six
+- Seven
+`, 65, 'D', 'MODERATE'],
+      [`---
+schema: b2i-brief@1
+template: web
+distilled: Store with thin items and a payment rabbit hole
+---
+# Store
+
+## Goal
+- things
+
+## Core flows
+1. Charge customers through Stripe checkout
+
+## Out of scope
+- a
+- b
+`, 35, 'F', 'HIGH RISK'],
+    ];
+    for (const [brief, score, letter, word] of cases) {
+      const sc = scoreBrief(brief);
+      assert.equal(sc.score, score, `expected ${score}, got ${sc.score} (${JSON.stringify(sc.breakdown)})`);
+      assert.equal(sc.letterGrade, letter);
+      assert.equal(sc.grade, word);
+    }
   });
 });

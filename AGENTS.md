@@ -15,7 +15,7 @@ Welcome to `brainstorm2idea` (`b2i`).
 - Run check on a brief: `node bin/b2i.mjs check [path|-] [--fix]` (`--fix` repairs mechanical issues: frontmatter quoting, missing schema, whitespace)
 - Run doability scorer: `node bin/b2i.mjs score [path|-] [--json]` (`--json` includes per-category sub-scores)
 - Run idea spark discovery: `node bin/b2i.mjs spark [category] [--seed <id>] [--output <path>] [--force]`
-- Scaffold a starter brief (TODO sections): `node bin/b2i.mjs init <name> [--template web|api|cli|worker|library|none] [--output <path>]`
+- Scaffold a starter brief (TODO sections): `node bin/b2i.mjs init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--force]`
 - De-noise a raw transcript into a draft brief: `node bin/b2i.mjs dump [file|-] [--output <path>] [--force]`
 - Run export to prompt/issues/prd/json: `node bin/b2i.mjs export [path|-] [--format prompt|issues|prd|json] [--output <path>]`
 - Run list: `node bin/b2i.mjs list [dir] [--json]` (version/schema/templates, then every brief found in `./brief.md` + `./ideas/*.md` or `<dir>/*.md` with status, score, name — an ideas inbox, ready before draft)

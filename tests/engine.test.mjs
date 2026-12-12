@@ -19,6 +19,7 @@ import {
   VALID_TEMPLATES,
   SCHEMA_VERSION,
   VERSION,
+  SPARK_CATALOG,
 } from '../skills/brainstorm2idea/scripts/brainstorm2idea.mjs';
 
 const B2I_CLI = resolve('bin/b2i.mjs');
@@ -2687,5 +2688,394 @@ describe('21. Score: acknowledged rabbit holes', () => {
     const res = scoreBrief(ratingsDashboard('- TRUST: the gh CLI token stays on the local machine'));
     assert.deepEqual(res.categories.rabbitHoles.acknowledged, []);
     assert.equal(res.breakdown.rabbitHoles, 10, 'only RISK:/ASSUMPTION: lines acknowledge');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ## Demo and ## First test: the brief answers "how do I know the prototype
+// worked" and "what would make me drop the idea". Both optional; neither is
+// required, neither moves the score, and TODO placeholders in them are never
+// content (same rule as Alternatives/Invariants).
+// ---------------------------------------------------------------------------
+
+const repoRank = (sections = '') => `---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos by weekly npm downloads
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly npm downloads in one table
+
+## Core flows
+1. Fetch weekly downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+- Publishing anything to npm
+
+${sections}## Risks & assumptions
+- ASSUMPTION: the npm registry API needs no auth for weekly download counts
+`;
+
+const DEMO_SECTIONS = `## Demo
+- Done when: I open the page and see all 8 repos sorted by weekly downloads
+
+## First test
+- Test: check the npm API returns weekly downloads for all 8 packages
+- Kill if: fewer than 3 of my repos have any downloads
+
+`;
+
+const TODO_SECTIONS = `## Demo
+- TODO: Done when: <what you can see or run when the prototype works>
+
+## First test
+- TODO: Test: <cheapest check of the riskiest assumption>. Kill if: <result that ends the idea>
+
+`;
+
+describe('22. ## Demo and ## First test: check, score, judgment', () => {
+  test('neither section is required: a brief without them passes 7/7', () => {
+    const res = validateBrief(repoRank());
+    assert.equal(res.ok, true);
+    assert.equal(res.passed, 7);
+    assert.equal(res.total, 7, 'still 7 checks, no new one');
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+  });
+
+  test('TODO bullets are placeholders: never errors, no warnings, judgment missing', () => {
+    const res = validateBrief(repoRank(TODO_SECTIONS));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('demo:') || w.startsWith('first test:')),
+      JSON.stringify(res.warnings)
+    );
+  });
+
+  test('filled sections report judgment ok, with no warning at 2 bullets', () => {
+    const res = validateBrief(repoRank(DEMO_SECTIONS));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.judgment.demo, 'ok');
+    assert.equal(res.judgment.firstTest, 'ok');
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('demo:') || w.startsWith('first test:')),
+      JSON.stringify(res.warnings)
+    );
+  });
+
+  test('more than 2 filled bullets warns, once per section', () => {
+    const res = validateBrief(repoRank('## Demo\n- Done when: a\n- Done when: b\n- Done when: c\n\n## First test\n- Test: t1\n- Test: t2\n- Test: t3\n\n'));
+    assert.equal(res.ok, true, 'a long section is a warning, never a failure');
+    assert.ok(res.warnings.includes('demo: 3 bullets, keep it to 1-2'), JSON.stringify(res.warnings));
+    assert.ok(res.warnings.includes('first test: 3 bullets, keep it to 1-2'), JSON.stringify(res.warnings));
+  });
+
+  test('the score number never moves; a missing Demo earns exactly one tip', () => {
+    const bare = scoreBrief(repoRank());
+    const full = scoreBrief(repoRank(DEMO_SECTIONS));
+    assert.equal(full.score, bare.score, 'the sections do not change the number');
+    assert.equal(full.score, 100);
+    assert.ok(
+      bare.tips.some((t) => t === '💡 Add ## Demo: one observable "done when" line, so you know when the prototype works.'),
+      JSON.stringify(bare.tips)
+    );
+    assert.ok(!full.tips.some((t) => t.startsWith('💡 Add ## Demo')), JSON.stringify(full.tips));
+    // judgment keys ride along on the score object, filled or missing
+    assert.equal(full.judgment.demo, 'ok');
+    assert.equal(full.judgment.firstTest, 'ok');
+    assert.equal(bare.judgment.demo, 'missing');
+    assert.equal(bare.judgment.firstTest, 'missing');
+  });
+
+  test('the judgment keys survive on a failing brief too', () => {
+    const res = scoreBrief(draftWith({ flows: '1. TODO: Smallest demoable flow' }));
+    assert.equal(res.ok, false);
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+  });
+});
+
+describe('22b. ## Demo and ## First test: every export format', () => {
+  test('prompt: Definition of Done right after the flows, then First Test', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prompt' });
+    assert.match(out, /## Definition of Done\n- Done when: I open the page and see all 8 repos sorted by weekly downloads/);
+    assert.match(out, /## First Test \(run before building more\)\n- Test: check the npm API returns weekly downloads for all 8 packages\n- Kill if: fewer than 3 of my repos have any downloads/);
+    const flowsIdx = out.indexOf('## Core User Flows / Implementation Scope');
+    const dodIdx = out.indexOf('## Definition of Done');
+    const ftIdx = out.indexOf('## First Test (run before building more)');
+    const ngIdx = out.indexOf('## Strict Non-Goals');
+    assert.ok(flowsIdx < dodIdx && dodIdx < ftIdx && ftIdx < ngIdx, 'Demo/First test sit between flows and non-goals');
+  });
+
+  test('issues: Demo bullets first in Acceptance Criteria, first test in Phase 1', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'issues' });
+    assert.match(out, /- \[ \] Run first test: Test: check the npm API returns weekly downloads for all 8 packages Kill if: fewer than 3 of my repos have any downloads/);
+    const phase1 = out.split('### Phase 2')[0];
+    assert.match(phase1, /- \[ \] Run first test: /, 'the first test line belongs to Phase 1');
+    assert.match(out, /## Acceptance Criteria\n- \[ \] \*\*Demo\*\*: Done when: I open the page/);
+    assert.ok(out.indexOf('- [ ] **Demo**:') < out.indexOf('- [ ] **Goal Met**:'), 'Demo criteria come first');
+    assert.ok(out.indexOf('- [ ] **Demo**:') < out.indexOf('- [ ] **Flow Verified**:'), 'Demo criteria come first');
+  });
+
+  test('prd: Demo (Definition of Done) and First Test & Kill Criteria sections', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prd' });
+    assert.match(out, /### \d+\. Demo \(Definition of Done\)\n- Done when: I open the page/);
+    assert.match(out, /### \d+\. First Test & Kill Criteria\n- Test: check the npm API returns weekly downloads for all 8 packages\n- Kill if: fewer than 3 of my repos have any downloads/);
+  });
+
+  test('json: demo and firstTest arrays', () => {
+    const json = JSON.parse(exportBrief(repoRank(DEMO_SECTIONS), { format: 'json' }));
+    assert.deepEqual(json.demo, ['Done when: I open the page and see all 8 repos sorted by weekly downloads']);
+    assert.deepEqual(json.firstTest, [
+      'Test: check the npm API returns weekly downloads for all 8 packages',
+      'Kill if: fewer than 3 of my repos have any downloads',
+    ]);
+    for (const key of ['ok', 'name', 'goals', 'flows', 'outOfScope', 'risks', 'alternatives', 'invariants', 'trust', 'score']) {
+      assert.ok(key in json, `existing key "${key}" is kept`);
+    }
+  });
+
+  test('an unfilled (TODO-only) section is never exported, in any format', () => {
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const out = exportBrief(repoRank(TODO_SECTIONS), { format });
+      assert.ok(!out.includes('## Definition of Done'), `${format} skips a TODO-only Demo`);
+      assert.ok(!out.includes('First Test'), `${format} skips a TODO-only First test`);
+      assert.ok(!out.includes('Done when: <'), `${format} carries no TODO text`);
+    }
+    assert.deepEqual(JSON.parse(exportBrief(repoRank(), { format: 'json' })).demo, []);
+    assert.deepEqual(JSON.parse(exportBrief(repoRank(), { format: 'json' })).firstTest, []);
+  });
+});
+
+describe('22c. ## Demo and ## First test: handoff and scaffolds', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('mergeSectionsIntoPrototype carries both; a TODO-only one is skipped', () => {
+    const skeleton = '# Prototype spec — Repo Rank\n\n## Goal\n-\n\n## Core flows\n1.\n\n## Out of scope\n-\n';
+    const merged = mergeSectionsIntoPrototype(skeleton, validateBrief(repoRank(DEMO_SECTIONS)));
+    assert.match(merged, /## Demo\n- Done when: I open the page/);
+    assert.match(merged, /## First test\n- Test: check the npm API/);
+
+    const todoMerged = mergeSectionsIntoPrototype(skeleton, validateBrief(repoRank(TODO_SECTIONS)));
+    assert.ok(!todoMerged.includes('## Demo'), 'a TODO-only Demo never reaches PROTOTYPE.md');
+    assert.ok(!todoMerged.includes('## First test'), 'a TODO-only First test never reaches PROTOTYPE.md');
+  });
+
+  test('handoff --target raw carries both into PROTOTYPE.md', () => {
+    const brief = join(TMP_DIR, 'repo-rank.md');
+    writeFileSync(brief, repoRank(DEMO_SECTIONS), 'utf8');
+    const res = runB2i(['handoff', join(TMP_DIR, 'repo-rank'), '--target', 'raw', '--brief', brief]);
+    assert.equal(res.code, 0, res.all);
+    const proto = readFileSync(join(TMP_DIR, 'repo-rank', 'PROTOTYPE.md'), 'utf8');
+    assert.match(proto, /## Demo\n- Done when: I open the page/);
+    assert.match(proto, /## First test\n- Test: check the npm API/);
+  });
+
+  test('init scaffolds both sections; only Goal/flows/Out of scope TODOs fail check', () => {
+    const target = join(TMP_DIR, 'init-demo.md');
+    const res = runB2i(['init', 'demo-app', '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    const md = readFileSync(target, 'utf8');
+    assert.match(md, /## Demo\n- TODO: Done when: <what you can see or run when the prototype works>/);
+    assert.match(md, /## First test\n- TODO: Test: <cheapest check of the riskiest assumption>\. Kill if: <result that ends the idea>/);
+
+    const valid = validateBrief(md);
+    assert.equal(valid.ok, false, 'init output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    assert.ok(!valid.errors.some((e) => /^demo/.test(e) || /^first test/.test(e)), 'Demo/First test TODOs never fail');
+    assert.equal(valid.judgment.demo, 'missing');
+    assert.equal(valid.judgment.firstTest, 'missing');
+  });
+
+  test('dump scaffolds both sections and still fails check only on placeholders', () => {
+    const res = runB2i(['dump', '-'], {}, 'I want a tool that counts words in a file.');
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /## Demo\n- TODO: Done when: <what you can see or run when the prototype works>/);
+    assert.match(res.stdout, /## First test\n- TODO: Test: <cheapest check of the riskiest assumption>\. Kill if: <result that ends the idea>/);
+    const valid = validateBrief(res.stdout);
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The ideas inbox: b2i list scans ./brief.md + ./ideas/*.md (or <dir>/*.md),
+// ranks ready before draft, then score, then name — and never crashes on a
+// stray non-brief or unreadable file.
+// ---------------------------------------------------------------------------
+
+describe('23. ideas inbox: b2i list', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('ranks ready briefs by score, then drafts; non-brief and unreadable .md files are skipped', () => {
+    // Two ready briefs with different scores (2 vs 1 solid Out of scope bullets).
+    const high = repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Alpha Rank');
+    const lower = repoRank(DEMO_SECTIONS)
+      .replace('# Repo Rank', '# Beta Rank')
+      .replace('- Publishing anything to npm\n', '');
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'alpha.md'), high, 'utf8');
+    writeFileSync(join(TMP_DIR, 'ideas', 'beta.md'), lower, 'utf8');
+    // One draft (init output) and one file that is not a brief at all.
+    runB2i(['init', 'my-draft', '--output', join(TMP_DIR, 'ideas', 'my-draft.md')], {}, null, TMP_DIR);
+    writeFileSync(join(TMP_DIR, 'ideas', 'not-a-brief.md'), '# Scratchpad\n\nJust notes, not a brief.\n', 'utf8');
+    // A directory whose name ends in .md is unreadable as a file: skipped.
+    mkdirSync(join(TMP_DIR, 'ideas', 'subdir.md'));
+
+    const scoreHigh = scoreBrief(high);
+    const scoreLower = scoreBrief(lower);
+    assert.ok(scoreHigh.score > scoreLower.score, 'the fixtures must differ in score');
+
+    const res = runB2i(['list'], {}, null, TMP_DIR);
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /b2i-brief@1/);
+    assert.match(res.stdout, /templates: web, api, cli, worker, library, none/);
+    const alphaIdx = res.stdout.indexOf('Alpha Rank —');
+    const betaIdx = res.stdout.indexOf('Beta Rank —');
+    const draftIdx = res.stdout.indexOf('my-draft —');
+    assert.ok(alphaIdx !== -1 && betaIdx !== -1 && draftIdx !== -1, res.stdout);
+    assert.ok(alphaIdx < betaIdx, 'higher score first');
+    assert.ok(betaIdx < draftIdx, 'ready before draft');
+    assert.match(res.stdout.slice(alphaIdx - 20, alphaIdx), /ready\s+100\/A/);
+    assert.match(res.stdout.slice(betaIdx - 20, betaIdx), /ready\s+85\/B/);
+    assert.match(res.stdout.slice(draftIdx - 20, draftIdx), /draft\s+-/);
+    assert.ok(!res.stdout.includes('not-a-brief.md'), 'non-brief .md files are not listed');
+    assert.ok(!res.stdout.includes('Scratchpad'));
+    assert.ok(!res.stdout.includes('subdir.md'), 'unreadable entries are skipped');
+
+    const json = JSON.parse(runB2i(['list', '--json'], {}, null, TMP_DIR).stdout);
+    assert.deepEqual(json.briefs.map((b) => b.name), ['Alpha Rank', 'Beta Rank', 'my-draft']);
+  });
+
+  test('list --json keeps the info keys and shapes each brief row', () => {
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'alpha.md'), repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Alpha Rank'), 'utf8');
+    runB2i(['init', 'my-draft', '--output', join(TMP_DIR, 'ideas', 'my-draft.md')], {}, null, TMP_DIR);
+
+    const parsed = JSON.parse(runB2i(['list', '--json'], {}, null, TMP_DIR).stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.tool, 'brainstorm2idea');
+    assert.equal(parsed.version, VERSION);
+    assert.equal(parsed.schema, SCHEMA_VERSION);
+    assert.deepEqual(parsed.templates, VALID_TEMPLATES);
+
+    const ready = parsed.briefs.find((b) => b.name === 'Alpha Rank');
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.score, 100);
+    assert.equal(ready.letterGrade, 'A');
+    assert.deepEqual(ready.errors, []);
+    assert.equal(ready.path, 'ideas/alpha.md');
+    assert.match(ready.distilled, /^CLI that ranks my repos/);
+
+    const draft = parsed.briefs.find((b) => b.name === 'my-draft');
+    assert.equal(draft.status, 'draft');
+    assert.equal(draft.score, null);
+    assert.equal(draft.letterGrade, null);
+    assert.ok(Array.isArray(draft.errors) && draft.errors.length > 0);
+    assert.ok(draft.errors.every((e) => /TODO placeholder/.test(e)));
+  });
+
+  test('with a dir, list scans only <dir>/*.md, not recursive', () => {
+    mkdirSync(join(TMP_DIR, 'other'));
+    mkdirSync(join(TMP_DIR, 'other', 'nested'));
+    writeFileSync(join(TMP_DIR, 'other', 'x.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    writeFileSync(join(TMP_DIR, 'other', 'nested', 'deep.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    writeFileSync(join(TMP_DIR, 'brief.md'), repoRank(DEMO_SECTIONS), 'utf8');
+
+    const res = runB2i(['list', 'other'], {}, null, TMP_DIR);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(res.stdout.includes('other/x.md'), res.stdout);
+    assert.ok(!res.stdout.includes('brief.md'), 'the cwd brief.md is not scanned when a dir is given');
+    assert.ok(!res.stdout.includes('deep.md'), 'not recursive');
+  });
+
+  test('with no dir, ./brief.md joins ./ideas/*.md', () => {
+    writeFileSync(join(TMP_DIR, 'brief.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'beta.md'), repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Beta Rank'), 'utf8');
+
+    const res = runB2i(['list'], {}, null, TMP_DIR);
+    assert.ok(res.stdout.includes('brief.md'), res.stdout);
+    assert.ok(res.stdout.includes('ideas/beta.md'), res.stdout);
+  });
+
+  test('no briefs found prints one dim hint; --json emits an empty inbox', () => {
+    const empty = join(TMP_DIR, 'empty');
+    mkdirSync(empty);
+    const res = runB2i(['list'], {}, null, empty);
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /No briefs found\. Start one: b2i init <name> --output ideas\/<name>\.md/);
+    const json = JSON.parse(runB2i(['list', '--json'], {}, null, empty).stdout);
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.briefs, []);
+  });
+});
+
+describe('24. --output creates missing parent directories', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('init --output ideas/x.md works in a fresh folder', () => {
+    const target = join(TMP_DIR, 'fresh', 'ideas', 'demo.md');
+    const res = runB2i(['init', 'demo', '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'init created the parent directory chain');
+  });
+
+  test('dump --output creates the parent directory', () => {
+    const target = join(TMP_DIR, 'dump-nested', 'ideas', 'draft.md');
+    const res = runB2i(['dump', '-', '--output', target], {}, 'I want a tool that counts words in a file.');
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'dump created the parent directory chain');
+  });
+
+  test('spark --seed --output creates the parent directory', () => {
+    const spark = SPARK_CATALOG[0];
+    const target = join(TMP_DIR, 'spark-nested', 'ideas', `${spark.id}.md`);
+    const res = runB2i(['spark', '--seed', spark.id, '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'spark created the parent directory chain');
+  });
+
+  test('creating parents never weakens the no-clobber refusal', () => {
+    const target = join(TMP_DIR, 'clobber', 'ideas', 'demo.md');
+    assert.equal(runB2i(['init', 'demo', '--output', target]).code, 0);
+    const res = runB2i(['init', 'demo', '--output', target]);
+    assert.equal(res.code, 1);
+    assert.match(res.all, /brief already exists/);
+    const dumpRes = runB2i(['dump', '-', '--output', target], {}, 'I want a tool that counts words in a file.');
+    assert.equal(dumpRes.code, 1);
+    assert.match(dumpRes.all, /brief already exists/);
   });
 });

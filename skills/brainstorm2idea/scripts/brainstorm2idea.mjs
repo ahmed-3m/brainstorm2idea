@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, statSync, readdirSync } from 'node:fs';
-import { resolve, join, basename, dirname } from 'node:path';
+import { resolve, join, basename, dirname, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter, parseSections, extractListItems, quoteFrontmatterValue, sanitizeInlineText } from './parser.mjs';
@@ -21,12 +21,12 @@ export const CLI_COMMANDS = ['check', 'score', 'spark', 'init', 'dump', 'export'
 export const HELP = {
   check: `Usage: b2i check [brief|-] [--fix] [--json]\n\nRun 7 hard lint checks on brief.md or stdin (compact verdict, max 3 failure notes).`,
   score: `Usage: b2i score [brief|-] [--json]\n\nCompute 0–100 Doability & Rabbit-Hole score with per-category breakdown.`,
-  spark: `Usage: b2i spark [category] [--seed <id>] [--output <path>] [--force] [--json]\n\nBrowse 40 curated prototype archetypes or seed a complete brief.md.`,
-  init: `Usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]\n\nScaffold a starter brief.md with TODO sections.`,
-  dump: `Usage: b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]\n\nDe-noise a raw transcript or dump into a draft brief skeleton.`,
+  spark: `Usage: b2i spark [category] [--seed <id>] [--output <path>] [--force] [--json]\n\nBrowse 40 curated prototype archetypes or seed a complete brief.md (--output creates missing parent directories).`,
+  init: `Usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]\n\nScaffold a starter brief.md with TODO sections (--output creates missing parent directories).`,
+  dump: `Usage: b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]\n\nDe-noise a raw transcript or dump into a draft brief skeleton (--output creates missing parent directories).`,
   export: `Usage: b2i export [brief|-] [--format prompt|issues|prd|json] [--output <path>] [--json]\n\nExport approved brief to kickoff prompt, GitHub issues, PRD, or JSON.`,
   handoff: `Usage: b2i handoff <dir> [--target i2p|raw] [--brief <path>] [--i2p <path>] [--dry-run] [--json]\n\nPre-flight check and scaffold project into idea2prototype or raw PROTOTYPE.md.`,
-  list: `Usage: b2i list [--json]\n\nPrint schema version (b2i-brief@1) and supported templates.`,
+  list: `Usage: b2i list [dir] [--json]\n\nPrint schema version (b2i-brief@1) and supported templates, then list briefs found in ./brief.md and ./ideas/*.md (or <dir>/*.md, not recursive): status (ready/draft), score, name, distilled, path — sorted ready first, then score, then name.`,
 };
 
 // ANSI terminal colors (strictly disabled in non-TTY or when NO_COLOR is set)
@@ -316,6 +316,16 @@ export function validateBrief(content, options = {}) {
     warnings.push(`invariants: ${invariantCount} bullets, recommended max 5`);
   }
 
+  // Demo / First test: optional "done when" and kill-criterion sections (1-2
+  // bullets each). Neither is required and TODO placeholders never count, so
+  // only an over-long filled section warns; there is no "missing" warning.
+  for (const [label, pattern] of [['demo', /^Demo$/i], ['first test', /^First test$/i]]) {
+    const count = filledItems(getSection(pattern)?.content).length;
+    if (count > 2) {
+      warnings.push(`${label}: ${count} bullets, keep it to 1-2`);
+    }
+  }
+
   // Two-product smell soft warning (advisory only)
   const goalBullets = goalItems;
   const twoProductCandidates = [...goalBullets, (meta.distilled || '').trim()].filter(Boolean);
@@ -425,7 +435,13 @@ function judgeBrief({ getSection, title, distilled }, warnings) {
     }
   }
 
-  return { alternatives, trust, trustTriggers, scopedOutSafety };
+  // Demo / First test: the observable "done when" outcome and the cheapest
+  // test of the riskiest assumption. Optional sections; a missing one never
+  // warns or fails — it only reports 'missing' so score can tip it.
+  const demo = filledItems(getSection(/^Demo$/i)?.content);
+  const firstTest = filledItems(getSection(/^First test$/i)?.content);
+
+  return { alternatives, trust, trustTriggers, scopedOutSafety, demo: demo.length > 0 ? 'ok' : 'missing', firstTest: firstTest.length > 0 ? 'ok' : 'missing' };
 }
 
 const safetyBulletsOf = (outOfScope) => extractListItems(outOfScope).filter((b) => SAFETY_CONTROL.test(b));
@@ -609,6 +625,9 @@ export function scoreBrief(content) {
   }
   if (valid.judgment.trustTriggers.length > 0 && filledItems(getSec(/^Invariants$/i)).length === 0) {
     tips.push('💡 Trust boundary in scope: add ## Invariants (≤5 rules every flow must obey, e.g. "the change being judged never edits its own gate").');
+  }
+  if (valid.judgment.demo === 'missing') {
+    tips.push('💡 Add ## Demo: one observable "done when" line, so you know when the prototype works.');
   }
 
   return {
@@ -908,8 +927,58 @@ function describeNotChecked(judgment) {
   return open.length ? `Not checked: ${open.join(', ')}.` : '';
 }
 
+// A markdown file is a brief only when its frontmatter names our schema
+// family (b2i-brief@1 today, b2i-brief@N tomorrow).
+const isBriefContent = (content) => String(parseFrontmatter(content).meta.schema || '').startsWith('b2i-brief@');
+
+/** Candidate brief paths: ./brief.md and ./ideas/*.md (no dir), or <dir>/*.md
+ *  (with a dir). Never recursive; a missing or unreadable directory is empty. */
+export function collectBriefFiles(dirArg) {
+  const candidates = [];
+  const addMarkdown = (dir) => {
+    try {
+      for (const name of readdirSync(dir).sort()) {
+        if (name.toLowerCase().endsWith('.md')) candidates.push(join(dir, name));
+      }
+    } catch {
+      // missing or unreadable directory: nothing to list there
+    }
+  };
+  if (dirArg) {
+    addMarkdown(resolve(process.cwd(), dirArg));
+  } else {
+    const root = resolve(process.cwd(), 'brief.md');
+    if (existsSync(root)) candidates.push(root);
+    addMarkdown(resolve(process.cwd(), 'ideas'));
+  }
+  return candidates;
+}
+
+/** One row of the ideas inbox: everything `list` reports about a brief file. */
+function briefRow(absPath, content) {
+  const valid = validateBrief(content);
+  const scored = valid.ok ? scoreBrief(content) : null;
+  const displayPath = relative(process.cwd(), absPath).split(/[\\/]+/).join('/');
+  return {
+    path: displayPath,
+    name: valid.meta.name || basename(absPath, '.md'),
+    status: valid.ok ? 'ready' : 'draft',
+    score: scored ? scored.score : null,
+    letterGrade: scored ? scored.letterGrade : null,
+    distilled: snip(valid.meta.distilled || '', 60),
+    errors: valid.errors,
+  };
+}
+
+// Ready briefs first, then the higher score, then the name (A < Z).
+const byInboxRank = (a, b) =>
+  (a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1) ||
+  (b.score ?? -1) - (a.score ?? -1) ||
+  (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
 export function cmdList(args) {
   const isJson = args.includes('--json');
+  const dirArg = args.find((a) => !a.startsWith('--')) || null;
   const info = {
     tool: 'brainstorm2idea',
     version: VERSION,
@@ -917,12 +986,36 @@ export function cmdList(args) {
     templates: VALID_TEMPLATES,
   };
 
+  // Scan the inbox: a file that is not a brief, or cannot be read, is skipped
+  // — the inbox never crashes on a stray note.
+  const briefs = [];
+  for (const file of collectBriefFiles(dirArg)) {
+    try {
+      const content = readFileSync(file, 'utf8');
+      if (!isBriefContent(content)) continue;
+      briefs.push(briefRow(file, content));
+    } catch {
+      // unreadable file (or a directory named *.md): skip it
+    }
+  }
+  briefs.sort(byInboxRank);
+
   if (isJson) {
-    console.log(JSON.stringify(info, null, 2));
+    console.log(JSON.stringify({ ok: true, ...info, briefs }, null, 2));
   } else {
     console.log(`${c.bold('brainstorm2idea')} ${c.dim(`v${VERSION}`)}`);
     console.log(`  schema:    ${c.cyan(SCHEMA_VERSION)}`);
     console.log(`  templates: ${c.cyan(VALID_TEMPLATES.join(', '))}`);
+    if (briefs.length === 0) {
+      console.log(`\n${c.dim('No briefs found. Start one: b2i init <name> --output ideas/<name>.md')}`);
+    } else {
+      console.log(`\n  briefs (${briefs.length}):`);
+      for (const b of briefs) {
+        const status = b.status === 'ready' ? c.green('ready') : c.yellow('draft');
+        const score = b.status === 'ready' ? `${b.score}/${b.letterGrade}` : '-';
+        console.log(`  ${status.padEnd(5)}  ${score.padEnd(5)}  ${b.name} — ${b.distilled}  ${c.dim(b.path)}`);
+      }
+    }
   }
   return 0;
 }
@@ -940,11 +1033,14 @@ export function resolveBriefOutput(outputPath) {
 
 /**
  * spark and dump, like init, never clobber an existing brief unless --force.
+ * A missing parent directory (e.g. --output ideas/x.md in a fresh folder) is
+ * created first, so the ideas inbox works without a manual mkdir.
  * `wx` makes the no-overwrite create atomic, so two concurrent writers can't
  * both pass an existence check. Returns an error message, or null once written.
  */
 function writeBriefNoClobber(path, content, force) {
   try {
+    mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content, { encoding: 'utf8', flag: force ? 'w' : 'wx' });
     return null;
   } catch (e) {
@@ -1087,7 +1183,9 @@ export function toI2pArg(value) {
 }
 
 // Optional sections carried through handoff after Notes, in this order.
-const JUDGMENT_SECTIONS = ['Alternatives', 'Invariants'];
+// Demo / First test come first: they tell the builder when the prototype is
+// done and what to check before building more.
+const JUDGMENT_SECTIONS = ['Demo', 'First test', 'Alternatives', 'Invariants'];
 // An unfilled init/dump scaffold (only TODO items) is not carried downstream.
 const isScaffoldOnly = (body) => extractListItems(body).length > 0 && filledItems(body).length === 0;
 
@@ -1693,6 +1791,10 @@ export function exportBrief(content, options = {}) {
   const notes = extractListItems(getSectionContent(/^Notes/i));
   const alternatives = filledItems(getSectionContent(/^Alternatives$/i));
   const invariants = filledItems(getSectionContent(/^Invariants$/i));
+  // Demo / First test: an unfilled (TODO-only) section is never exported,
+  // same rule as Alternatives and Invariants.
+  const demo = filledItems(getSectionContent(/^Demo$/i));
+  const firstTest = filledItems(getSectionContent(/^First test$/i));
   // TRUST: lines stay in `risks` (unchanged) and are also lifted out as security requirements.
   const isTrust = (r) => /^TRUST:/i.test(r);
   const trust = risks.filter(isTrust).map((r) => r.replace(/^TRUST:\s*/i, ''));
@@ -1714,6 +1816,8 @@ export function exportBrief(content, options = {}) {
       alternatives,
       invariants,
       trust,
+      demo,
+      firstTest,
       score: {
         total: scoreRes.score,
         grade: scoreRes.grade,
@@ -1734,6 +1838,14 @@ export function exportBrief(content, options = {}) {
     out += goals.map((g) => `- ${g}`).join('\n') + '\n\n';
     out += `## Core User Flows / Implementation Scope\n`;
     out += flows.map((f, i) => `${i + 1}. ${f}`).join('\n') + '\n\n';
+    if (demo.length > 0) {
+      out += `## Definition of Done\n`;
+      out += demo.map((d) => `- ${d}`).join('\n') + '\n\n';
+    }
+    if (firstTest.length > 0) {
+      out += `## First Test (run before building more)\n`;
+      out += firstTest.map((t) => `- ${t}`).join('\n') + '\n\n';
+    }
     out += `## Strict Non-Goals (Out of Scope — DO NOT IMPLEMENT)\n`;
     out += outOfScope.map((o) => `- ❌ ${o}`).join('\n') + '\n';
     if (invariants.length > 0) {
@@ -1769,7 +1881,11 @@ export function exportBrief(content, options = {}) {
     out += `### Phase 1: Foundations & Scaffolding\n`;
     out += `- [ ] Initialize repository structure for \`${template}\` template\n`;
     out += `- [ ] Configure local build/run scripts and test runner\n`;
-    out += `- [ ] Add basic smoke test ensuring harness runs cleanly\n\n`;
+    out += `- [ ] Add basic smoke test ensuring harness runs cleanly\n`;
+    if (firstTest.length > 0) {
+      out += `- [ ] Run first test: ${firstTest.join(' ')}\n`;
+    }
+    out += `\n`;
     out += `### Phase 2: Core User Flows\n`;
     out += flows.map((f) => `- [ ] ${f}`).join('\n') + '\n\n';
     out += `### Phase 3: Scope Guard & Hardening\n`;
@@ -1779,6 +1895,9 @@ export function exportBrief(content, options = {}) {
     out += `- [ ] End-to-end verification of all core flows\n`;
     out += `- [ ] Document quickstart in README\n\n`;
     out += `## Acceptance Criteria\n`;
+    if (demo.length > 0) {
+      out += demo.map((d) => `- [ ] **Demo**: ${d}`).join('\n') + '\n';
+    }
     out += goals.map((g) => `- [ ] **Goal Met**: ${g}`).join('\n') + '\n';
     out += flows.map((f) => `- [ ] **Flow Verified**: ${f}`).join('\n');
     return out.trimEnd() + '\n';
@@ -1821,6 +1940,14 @@ export function exportBrief(content, options = {}) {
         return at > 0 ? `- **${a.slice(0, at)}**: ${a.slice(at + 2)}` : `- ${a}`;
       }).join('\n') + '\n\n';
     }
+    if (demo.length > 0) {
+      out += `### 9. Demo (Definition of Done)\n`;
+      out += demo.map((d) => `- ${d}`).join('\n') + '\n\n';
+    }
+    if (firstTest.length > 0) {
+      out += `### 10. First Test & Kill Criteria\n`;
+      out += firstTest.map((t) => `- ${t}`).join('\n') + '\n\n';
+    }
     out += `---\n*Generated by [brainstorm2idea](https://github.com/Ahmed-3M/brainstorm2idea) v${VERSION}*\n`;
     return out;
   }
@@ -1837,6 +1964,11 @@ function judgmentScaffold(template) {
   }
   return md;
 }
+
+// Demo / First test scaffold shared by init and dump: the observable "done
+// when" line and the cheapest kill-or-keep check. Both are TODO placeholders,
+// so they never make check fail — only Goal/flows/Out of scope TODOs do.
+const demoScaffold = '## Demo\n- TODO: Done when: <what you can see or run when the prototype works>\n\n## First test\n- TODO: Test: <cheapest check of the riskiest assumption>. Kill if: <result that ends the idea>';
 
 // ---------------------------------------------------------------------------
 // dump heuristics: classify a de-noised transcript into draft sections.
@@ -2185,6 +2317,8 @@ ${flowsHeader}
 ## Out of scope
 ${outOfScopeSection}
 
+${demoScaffold}
+
 ## Risks & assumptions
 ${risksSection}
 
@@ -2281,6 +2415,8 @@ ${flowsHeader}
 ## Out of scope
 - TODO: Non-goals to exclude from the prototype milestone
 
+${demoScaffold}
+
 ## Risks & assumptions
 - ASSUMPTION: Inferred from project context; needs human confirmation
 
@@ -2308,6 +2444,8 @@ ${judgmentScaffold(chosenTemplate)}`;
     return 1;
   }
 
+  // --output may target a fresh folder (ideas/x.md): create its parent first.
+  mkdirSync(dirname(resolvedOut), { recursive: true });
   writeFileSync(resolvedOut, briefMd.trimEnd() + '\n', 'utf8');
 
   if (isJson) {
@@ -2478,7 +2616,7 @@ function route(command, rest = []) {
       console.log(`  b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]`);
       console.log(`  b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]`);
       console.log(`  b2i handoff <dir> [--target i2p|raw] [--brief <path>] [--i2p <path>] [--dry-run] [--json]`);
-      console.log(`  b2i list [--json]`);
+      console.log(`  b2i list [dir] [--json]`);
       console.log(`  b2i version`);
       return 0;
     default:

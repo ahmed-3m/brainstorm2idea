@@ -18,5 +18,5 @@ Welcome to `brainstorm2idea` (`b2i`).
 - Scaffold a starter brief (TODO sections): `node bin/b2i.mjs init <name> [--template web|api|cli|worker|library|none] [--output <path>]`
 - De-noise a raw transcript into a draft brief: `node bin/b2i.mjs dump [file|-] [--output <path>] [--force]`
 - Run export to prompt/issues/prd/json: `node bin/b2i.mjs export [path|-] [--format prompt|issues|prd|json] [--output <path>]`
-- Run list: `node bin/b2i.mjs list`
+- Run list: `node bin/b2i.mjs list [dir] [--json]` (version/schema/templates, then every brief found in `./brief.md` + `./ideas/*.md` or `<dir>/*.md` with status, score, name — an ideas inbox, ready before draft)
 - Run handoff: `node bin/b2i.mjs handoff <dir> [--target i2p|raw] [--brief <path>] [--i2p <path>] [--dry-run]` (i2p target validates the template against the live i2p template set when reachable, falling back to the shipped set offline)

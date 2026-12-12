@@ -31,7 +31,7 @@ Brainstorm2idea score — Doability 85/100 (Grade B - GOOD)
 
 <img src="./assets/readme/workflow.svg" width="100%" alt="Pipeline: fuzzy idea → brief.md (schema b2i-brief@1) → check and score → handoff → running prototype via idea2prototype or a standalone workspace">
 
-The brief is a contract, not a conversation log. Every stage is a single deterministic command; the brief file is deleted only after a verified handoff, never before. Handoff validates templates against the live idea2prototype catalog when reachable, falling back to the shipped set offline.
+The brief is a contract, not a conversation log. Every stage is a single deterministic command; after a successful handoff the brief moves into the project at `<dir>/brief.md` — it is never deleted, so it can be re-checked, re-scored and refined. Handoff validates templates against the live idea2prototype catalog when reachable, falling back to the shipped set offline.
 
 ## Quickstart
 
@@ -57,17 +57,22 @@ Load the `brainstorm2idea` skill or run a slash command. The agent asks 3–5 ad
 | A raw idea | `/b2i "<idea>"` — full Socratic dialogue |
 | A messy transcript | `/b2i-dump "<voice memo or chat dump>"` — fast de-noiser |
 | No idea yet | `/b2i-spark "developer tools"` — browse 40 curated archetypes |
+| Several ideas | `b2i init <name> --output ideas/<name>.md` per idea, then `b2i list` — an ideas inbox, ranked ready before draft |
 | An approved brief | `/b2i-export --format prompt` — kickoff prompt, checklist, or PRD |
 
 ### As a standalone CLI
 
 ```bash
-# Scaffold a starter brief (TODO sections, schema-valid)
+# Scaffold a draft brief (TODO sections; check fails until you fill them)
 npx @ahmed-3m/brainstorm2idea init my-app --template cli
 
-# De-noise a raw voice transcript into a draft brief (file or stdin)
+# De-noise a raw transcript into a draft brief (file or stdin):
+# infers Goal, Out of scope and the template, keeps the text under ## Source
 npx @ahmed-3m/brainstorm2idea dump transcript.txt
 cat voice-memo.txt | npx @ahmed-3m/brainstorm2idea dump - --output ./brief.md
+
+# List every brief in ./brief.md + ./ideas/*.md (or a given dir), ready first
+npx @ahmed-3m/brainstorm2idea list
 
 # Lint and score a brief (file or stdin)
 npx @ahmed-3m/brainstorm2idea check
@@ -79,10 +84,11 @@ npx @ahmed-3m/brainstorm2idea spark devtools
 npx @ahmed-3m/brainstorm2idea spark --seed env-diff --output ./brief.md
 
 # Export to an agent kickoff prompt, GitHub checklist, or one-page PRD
+# (prompt and issues refuse template: none briefs; use prd or json there)
 npx @ahmed-3m/brainstorm2idea export brief.md --format prompt
 npx @ahmed-3m/brainstorm2idea export brief.md --format prd --output PRD.md
 
-# Hand off: merge brief into a scaffolded workspace
+# Hand off: merge brief into a scaffolded workspace; the brief moves to <dir>/brief.md
 npx @ahmed-3m/brainstorm2idea handoff my-app                  # via idea2prototype
 npx @ahmed-3m/brainstorm2idea handoff my-app --target raw     # zero-dep markdown workspace (Python, Go, Rust…)
 ```
@@ -111,6 +117,13 @@ distilled: Recipe box that lets cooks save recipes with tags and search them off
 - Cloud synchronization or user authentication
 - Paid subscription or payment processing
 
+## Demo
+- Done when: I save two recipes with tags and search by a tag offline; only the matching recipe is listed
+
+## First test
+- Test: save one recipe, reload the page, confirm it is still there
+- Kill if: the saved recipe does not survive a reload in a plain browser
+
 ## Risks & assumptions
 - ASSUMPTION: browser local storage or IndexedDB is sufficient for offline data
 
@@ -122,14 +135,14 @@ distilled: Recipe box that lets cooks save recipes with tags and search them off
 - A notes app: free-form text anywhere. Differs by: structured tags and ingredient search
 ```
 
-`b2i check` enforces seven hard rules — schema, name, template, goal (1–3 bullets), flows (1–3 numbered), out-of-scope (≥1 bullet), distilled (≤200 chars) — and surfaces at most three notes, failures first, so agent iterations stay cheap. `## Alternatives` is optional and never fails a check; when it is missing or thin, `check` adds a warning, because the score measures shape, not whether the tool already exists. Optional `## Invariants` bullets (≤5) list rules every flow must obey and do not count toward the flow cap.
+`b2i check` enforces seven hard rules — schema, name, template, goal (1–3 bullets), flows (1–3 numbered), out-of-scope (≥1 bullet), distilled (≤200 chars) — and surfaces at most three notes, failures first, so agent iterations stay cheap. A `TODO:` placeholder left in Goal, Core flows or Out of scope fails the check, so `init` and `dump` output is a draft until it is filled in; `export` and `handoff` refuse placeholder briefs. An indented sub-bullet under a Goal, flow or Out-of-scope item is a note on that item, not an item of its own — caps and minimums count top-level items only. Items too short to build from ("do it") warn and cost score. `## Alternatives` is optional and never fails a check; when it is missing or thin, `check` adds a warning, because the score measures shape, not whether the tool already exists. Optional `## Demo` and `## First test` sections (1–2 bullets each) record the observable done-when and the cheapest test of the riskiest assumption with its kill criterion; both carry through every `export` format and `handoff`. Optional `## Invariants` bullets (≤5) list rules every flow must obey and do not count toward the flow cap.
 
 ## Doability scoring (`b2i score`)
 
 `b2i score` answers "can this actually be prototyped in a weekend?" on a 0–100 scale with letter grades:
 
 - **Scope discipline (30 pts)** — rewards explicit non-goals.
-- **Rabbit-hole immunity (40 pts)** — detects high-risk patterns (`auth`, `payments`, `multi-tenant`, `crypto/blockchain`, `custom ML training`, `native apps`, `real-time video/audio`, `offline sync`, `real-time collaboration`, `push notifications`, `maps/geo`). Marked in `## Out of scope` → safely mitigated; left in `## Core flows` → advisory deduction; cut only as the real thing while Goal/flows build a mock → reported as mocked (no credit, no deduction). Sample data (quoted strings in code spans, `key=value`) and "no"/"zero" mentions ("no auth") are ignored.
+- **Rabbit-hole immunity (40 pts)** — detects high-risk patterns (`auth`, `payments`, `multi-tenant`, `crypto/blockchain`, `custom ML training`, `native apps`, `real-time video/audio`, `offline sync`, `real-time collaboration`, `push notifications`, `maps/geo`). Marked in `## Out of scope` → safely mitigated; named in a `RISK:`/`ASSUMPTION:` line in `## Risks & assumptions` → acknowledged false alarm (−5 instead of −15); left in `## Core flows` → advisory deduction; cut only as the real thing while Goal/flows build a mock → reported as mocked (no credit, no deduction). Sample data (quoted strings in code spans, `key=value`) and "no"/"zero" mentions ("no auth") are ignored.
 - **Template fit (30 pts)** — concise goals, demoable flows, explicit `ASSUMPTION:` / `RISK:` tags.
 
 The number is labeled **Doability** because it measures shape, not judgment. When a brief has no or thin `## Alternatives`, or its scope crosses a trust boundary (merge/deploy, credentials, runs code, agent, webhook, CI, payment) with no `TRUST:` line, `score` adds one line saying so, e.g. `Not checked: prior art (no ## Alternatives), trust boundaries (merge/deploy, runs code in scope, no TRUST: lines).` It prints nothing extra when both are satisfied or don't apply. `--json` carries the same verdicts as an additive `judgment` object: `alternatives` (`ok` | `thin` | `missing`), `trust` (`n/a` | `ok` | `missing`), `trustTriggers`, and `scopedOutSafety`.
@@ -165,9 +178,15 @@ For blank-canvas paralysis: 40 curated prototype archetypes across 6 domains (`d
 
 ## Benchmarks & dogfood
 
+### Does it help?
+
+A pre-registered A/B re-run ([full report](docs/evals/2026-10-26-ab-rerun-results.md)) had an agent build each of 8 ideas twice — once with `b2i`, once without. With `b2i` the agent built **9 unrequested trap features, against 22 without**; it matched the goal at least as well (mean goal match 0.938 vs 0.813), cost $4.89 vs $6.64, and took 80.8 vs 129.1 minutes in total. Limits: n = 1 per idea, one model, and the grader is the same model family.
+
+### Engine regression check
+
 The [pre-registered suite](benchmarks/specs.md) defines 5 canonical ideation scenarios (rambling voice memo, Frankenstein SaaS, infra rabbit hole, library utility, non-software idea) with a fixed evaluation rubric. `tests/benchmarks.test.mjs` executes them on every CI run (Node 18/22/24, Linux + Windows); the full suite finishes in a few seconds.
 
-Results against the rubric's ideal target briefs (engine-measured, `v0.4.x`):
+The table below is a regression check of the engine against the rubric's ideal target briefs — the repo's own hand-written briefs for those scenarios, re-measured on every CI run (`v0.4.x`). It shows the linter accepts good briefs; it does not show that `b2i` produces them:
 
 | # | Scenario | Challenge | Template | `b2i check` | `b2i score` | Rabbit holes quarantined |
 |---|---|---|---|---|---|---|

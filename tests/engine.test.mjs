@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import {
   parseFrontmatter,
   parseSections,
+  extractListItems,
   validateBrief,
   mergeSectionsIntoPrototype,
   exportBrief,
@@ -2287,5 +2288,404 @@ writeFileSync(join(dir, 'PROTOTYPE.md'), '# Prototype spec\\n\\n## Goal\\n-\\n\\
       assert.equal(res.code, 0, res.all);
       assert.ok(existsSync(brief), `${target}: the brief is untouched by a dry run`);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// b2i dump: sentence classification, template guess, ## Source transcript.
+// Deterministic heuristics only; the draft still fails check on the flows TODO.
+// ---------------------------------------------------------------------------
+
+const dumpResult = (input, extraArgs = []) => {
+  const res = runB2i(['dump', '-', ...extraArgs], {}, input);
+  assert.equal(res.code, 0, res.all);
+  const { meta, body } = parseFrontmatter(res.stdout);
+  const { sections } = parseSections(body);
+  return { meta, sections, stdout: res.stdout };
+};
+
+describe('19. dump: transcript classification', () => {
+  test('the memo fixture: wants/hedges/deferrals split, web guess, ## Source, flows-only TODO', () => {
+    const res = runB2i(['dump', join(FIXTURES_DIR, 'dump-memo.txt')]);
+    assert.equal(res.code, 0, res.all);
+    const { meta } = parseFrontmatter(res.stdout);
+    const { sections } = parseSections(parseFrontmatter(res.stdout).body);
+
+    // Template guessed from the earliest keyword mention ("one page that" < "dashboard")
+    assert.equal(meta.template, 'web');
+    assert.match(res.stdout, /- ASSUMPTION: template "web" guessed from "one page that"; change it if wrong/);
+
+    // distilled: the want clause with its "I just want " lead removed, capitalised
+    assert.equal(meta.distilled, 'One page that shows me which ones are alive.');
+
+    // Goal: the want clause (preamble trimmed) plus the de-hedged feature
+    assert.deepEqual(extractListItems(sections['Goal']), [
+      'I just want one page that shows me which ones are alive.',
+      'It pulls GitHub stars and npm weekly downloads.',
+    ]);
+
+    // Out of scope: weekly email, kill suggestions, GitHub login (periods and
+    // leading connectives removed, new first letter capitalised)
+    assert.deepEqual(extractListItems(sections['Out of scope']), [
+      'It would be cool if it also emailed me weekly',
+      'Eventually maybe it could suggest which project to kill',
+      'Login with GitHub would be nice but not needed',
+    ]);
+
+    // ## Source keeps the whole de-noised transcript as a blockquote
+    assert.ok(sections.Source, '## Source parses as its own section');
+    for (const fragment of [
+      'I keep losing track of which of my side projects actually have users',
+      'just want one page that shows me which ones are alive',
+      'Maybe it pulls GitHub stars and npm weekly downloads',
+      'It would be cool if it also emailed me weekly',
+      'little web dashboard',
+      'Login with GitHub would be nice but not needed',
+    ]) {
+      assert.ok(sections.Source.includes(`> `) && sections.Source.includes(fragment), `## Source keeps "${fragment}"`);
+    }
+
+    // Still a draft: fails check ONLY on the flows TODO
+    const valid = validateBrief(res.stdout);
+    assert.equal(valid.ok, false, 'a dump draft still fails check');
+    assert.deepEqual(
+      valid.errors,
+      ['flows: 1 TODO placeholder left (fill it in or delete it)'],
+      `only the flows TODO may fail (${valid.errors.join(', ')})`
+    );
+  });
+
+  test('a hard-wrapped memo yields the same Goal, Out of scope, template and distilled', () => {
+    const read = (fixture) => {
+      const res = runB2i(['dump', join(FIXTURES_DIR, fixture)]);
+      assert.equal(res.code, 0, res.all);
+      const { meta } = parseFrontmatter(res.stdout);
+      const { sections } = parseSections(parseFrontmatter(res.stdout).body);
+      return { meta, sections };
+    };
+    const oneLine = read('dump-memo.txt');
+    const wrapped = read('dump-memo-wrapped.txt');
+
+    assert.equal(wrapped.meta.template, oneLine.meta.template, 'template: web, guessed the same way');
+    assert.equal(wrapped.meta.distilled, oneLine.meta.distilled);
+    assert.deepEqual(extractListItems(wrapped.sections['Goal']), extractListItems(oneLine.sections['Goal']));
+    assert.deepEqual(extractListItems(wrapped.sections['Out of scope']), extractListItems(oneLine.sections['Out of scope']));
+
+    // ## Source keeps the original hard-wrapped line breaks (not reflowed)
+    const sourceLines = wrapped.sections.Source.split(/\r?\n/);
+    assert.ok(sourceLines.length > 1, 'the wrapped transcript keeps its line breaks');
+    assert.ok(sourceLines.every((l) => l.startsWith('> ')), JSON.stringify(sourceLines.slice(0, 2)));
+  });
+
+  test('hard-wrapped input: lines join mid-sentence and bare "rest" no longer guesses api', () => {
+    const input = 'So the rest of the team keeps asking me who paid for the pitch.\nI want a page where the captain posts the\ncost and everyone marks themselves paid.\nMaybe later it could send reminders.';
+    const { meta, sections } = dumpResult(input);
+    assert.equal(meta.template, 'none', 'no api guess from bare "rest"');
+    // the want sentence joins across the line break, whole
+    assert.deepEqual(extractListItems(sections['Goal']), [
+      'I want a page where the captain posts the cost and everyone marks themselves paid.',
+    ]);
+    assert.deepEqual(extractListItems(sections['Out of scope']), ['Maybe later it could send reminders']);
+    assert.equal(meta.distilled, 'A page where the captain posts the cost and everyone marks themselves paid.');
+  });
+
+  test('blank lines and list-item lines stay paragraph boundaries', () => {
+    const para = dumpResult('I want a page that lists my repos\nand their stars.\n\nMaybe it could email weekly.');
+    assert.deepEqual(extractListItems(para.sections['Goal']), ['I want a page that lists my repos and their stars.']);
+    assert.ok(extractListItems(para.sections['Out of scope']).includes('Maybe it could email weekly'));
+
+    const listy = dumpResult('I want a page that lists my repos\nand their stars.\n- maybe email weekly');
+    assert.deepEqual(extractListItems(listy.sections['Goal']), ['I want a page that lists my repos and their stars.']);
+    // the list item stays its own boundary, and its marker is formatting
+    assert.ok(extractListItems(listy.sections['Out of scope']).includes('maybe email weekly'));
+  });
+
+  test('every deferral marker parks its sentence in ## Out of scope', () => {
+    const cases = [
+      ['Maybe we add team workspaces.', 'Maybe we add team workspaces'],
+      ['Eventually it suggests which projects to kill.', 'Eventually it suggests which projects to kill'],
+      ['Someday it syncs with the cloud.', 'Someday it syncs with the cloud'],
+      ['Full theming lands later.', 'Full theming lands later'],
+      ['Offline mode arrives in v2.', 'Offline mode arrives in v2'],
+      ['It would be cool if it also emailed me.', 'It would be cool if it also emailed me'],
+      ['Dark mode would be nice.', 'Dark mode would be nice'],
+      ['Keyboard shortcuts are nice to have.', 'Keyboard shortcuts are nice to have'],
+      ['Login with GitHub is not needed.', 'Login with GitHub is not needed'],
+      ['It could also generate invoices.', 'It could also generate invoices'],
+      ['Translations come down the road.', 'Translations come down the road'],
+      ['Real-time chat arrives in the future.', 'Real-time chat arrives in the future'],
+    ];
+    for (const [sentence, item] of cases) {
+      const { sections } = dumpResult(`I want a page that lists my repos. ${sentence}`);
+      const oos = extractListItems(sections['Out of scope']);
+      assert.ok(oos.includes(item), `"${sentence}" -> Out of scope, got ${JSON.stringify(oos)}`);
+      const goal = extractListItems(sections['Goal']);
+      assert.ok(!goal.some((g) => g.includes(item)), `"${sentence}" must not land in Goal`);
+    }
+  });
+
+  test('a maybe-only want or hedged feature is hedging, not deferring', () => {
+    // want marker + "maybe" and nothing else: hedging
+    const want = dumpResult('I just want a CLI, maybe with colors.');
+    assert.deepEqual(extractListItems(want.sections['Goal']), ['I just want a CLI, maybe with colors.']);
+    assert.match(want.sections['Out of scope'], /^- TODO:/);
+    // distilled drops the "I just want " lead and capitalises
+    assert.equal(want.meta.distilled, 'A CLI, maybe with colors.');
+
+    // "maybe + it/this + present-tense verb" proposes the mechanism; a Goal
+    // bullet reads as a statement, so its leading "Maybe " is stripped
+    const hedged = dumpResult('Maybe it pulls GitHub stars and npm weekly downloads.');
+    assert.deepEqual(extractListItems(hedged.sections['Goal']), ['It pulls GitHub stars and npm weekly downloads.']);
+    assert.match(hedged.sections['Out of scope'], /^- TODO:/);
+
+    // "maybe it could suggest" has no present-tense verb: still a deferral
+    const could = dumpResult('Maybe it could suggest which project to kill.');
+    assert.ok(extractListItems(could.sections['Out of scope']).includes('Maybe it could suggest which project to kill'));
+    assert.match(could.sections['Goal'], /^- TODO:/);
+
+    // a deferral marker beside "maybe" defers even a want
+    const eventually = dumpResult('Eventually I want a mobile app.');
+    assert.ok(extractListItems(eventually.sections['Out of scope']).includes('Eventually I want a mobile app'));
+  });
+
+  test('a want marker after a clause break trims the preamble', () => {
+    const trimmed = dumpResult('I have eight repos and I just want a page that shows stars.');
+    assert.deepEqual(extractListItems(trimmed.sections['Goal']), ['I just want a page that shows stars.']);
+    assert.equal(trimmed.meta.distilled, 'A page that shows stars.');
+
+    // a break that only ends AT the marker never eats it: " so I can " is
+    // itself the want marker
+    const soThat = dumpResult('It reads my notes so I can search them.');
+    assert.deepEqual(extractListItems(soThat.sections['Goal']), ['It reads my notes so I can search them.']);
+
+    // the want marker at the start of the sentence: nothing to trim
+    const whole = dumpResult('I want a page where the captain posts the cost.');
+    assert.deepEqual(extractListItems(whole.sections['Goal']), ['I want a page where the captain posts the cost.']);
+
+    // an un-stripped lead under 10 characters keeps the full Goal text
+    const short = dumpResult('I want it.');
+    assert.equal(short.meta.distilled, 'I want it.');
+  });
+
+  test('leading connectives are stripped and capitalised; "Maybe " only from Goal', () => {
+    const oos = dumpResult('I want a local page. But login with GitHub is not needed.');
+    assert.ok(extractListItems(oos.sections['Out of scope']).includes('Login with GitHub is not needed'));
+
+    const goal = dumpResult('And maybe it pulls GitHub stars.');
+    assert.deepEqual(extractListItems(goal.sections['Goal']), ['It pulls GitHub stars.']);
+
+    // "Maybe" in an Out of scope bullet stays (it is the deferral word there)
+    const oosMaybe = dumpResult('I want a local page. Maybe it could email weekly.');
+    assert.ok(extractListItems(oosMaybe.sections['Out of scope']).includes('Maybe it could email weekly'));
+  });
+
+  test('a rabbit-hole sentence is quarantined into ## Out of scope', () => {
+    const { sections } = dumpResult('I want a page that shows my open PRs. It also handles OAuth login for the whole team.');
+    assert.deepEqual(extractListItems(sections['Goal']), ['I want a page that shows my open PRs.']);
+    assert.ok(
+      extractListItems(sections['Out of scope']).includes('It also handles OAuth login for the whole team'),
+      JSON.stringify(extractListItems(sections['Out of scope']))
+    );
+
+    // deferred AND a rabbit hole: one bullet, not two
+    const both = dumpResult('I want a local page. Maybe it supports Stripe payments eventually.');
+    const stripeBullets = extractListItems(both.sections['Out of scope']).filter((i) => /Stripe/.test(i));
+    assert.deepEqual(stripeBullets, ['Maybe it supports Stripe payments eventually']);
+  });
+
+  test('template guess: the earliest keyword mention in the text wins', () => {
+    const web = dumpResult('I want a web dashboard for my repos. I also live in the terminal.');
+    assert.equal(web.meta.template, 'web', 'web beats the later terminal mention');
+
+    const cli = dumpResult('I live in the terminal, so I want a CLI that also renders a web dashboard.');
+    assert.equal(cli.meta.template, 'cli', 'terminal beats the later dashboard mention');
+    assert.match(cli.stdout, /- ASSUMPTION: template "cli" guessed from "terminal"/);
+
+    assert.equal(dumpResult('It is a cron job that emails me.').meta.template, 'worker');
+    assert.equal(dumpResult('It exposes one JSON endpoint.').meta.template, 'api');
+    assert.equal(dumpResult('It ships as an npm package.').meta.template, 'library');
+
+    const none = dumpResult('I want a thing that tallies numbers.');
+    assert.equal(none.meta.template, 'none', 'no keyword: fall back to none');
+    assert.ok(!none.stdout.includes('guessed from'), 'no ASSUMPTION line without a guess');
+  });
+
+  test('everyday words no longer guess a template; phrases do', () => {
+    // bare "page", "rest", "extension" and "module" stay quiet
+    assert.equal(dumpResult('I want a page that lists my repos.').meta.template, 'none', 'bare "page" is not web');
+    assert.equal(dumpResult('It shows the rest of the backlog.').meta.template, 'none', 'bare "rest" is not api');
+    assert.equal(dumpResult('It tallies lines of code per file extension.').meta.template, 'none', 'bare "extension" is not web');
+    assert.equal(dumpResult('It loads one module per file.').meta.template, 'none', 'bare "module" is not library');
+
+    // the phrase forms still fire
+    assert.equal(dumpResult('It is a landing page for the cafe.').meta.template, 'web');
+    assert.equal(dumpResult('It is a web page for the cafe.').meta.template, 'web');
+    assert.equal(dumpResult('It is a browser extension that blocks ads.').meta.template, 'web');
+    assert.equal(dumpResult('It is a chrome extension that blocks ads.').meta.template, 'web');
+    assert.equal(dumpResult('It calls a rest api.').meta.template, 'api');
+    assert.equal(dumpResult('It ships as a python package.').meta.template, 'library');
+    assert.equal(dumpResult('It is a node module.').meta.template, 'library');
+  });
+
+  test('--template overrides the guess and adds no ASSUMPTION line', () => {
+    const res = dumpResult('I want a web dashboard for my repos.', ['--template', 'cli']);
+    assert.equal(res.meta.template, 'cli');
+    assert.ok(!res.stdout.includes('guessed from'), 'an explicit template is never reported as a guess');
+    assert.match(res.stdout, /## Core flows/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ## Source: the transcript a dump preserves. Every consumer reads only its
+// own headings, so the quoted text never counts as Notes and never reaches
+// the rabbit-hole, trust or smell matchers.
+// ---------------------------------------------------------------------------
+
+const SOURCE_BRIEF = `---
+schema: b2i-brief@1
+template: web
+distilled: Page that lists my repos
+---
+# Repo Page
+
+## Goal
+- Show my repositories on one page
+
+## Core flows
+1. Open the page and see the repo list
+
+## Out of scope
+- User accounts
+- Custom themes
+
+## Risks & assumptions
+- RISK: sample data only
+
+## Notes
+- Static JSON data file
+
+## Alternatives
+- GitHub profile page: lists repos. Differs by: adds npm download counts
+- star-history: charts stars over time. Differs by: adds alive or dead status
+
+## Source
+> It would be nice if it also accepted Stripe payments and deployed to production on every push. Maybe multi-tenant billing someday. Login with GitHub would be nice but not needed.
+`;
+
+describe('20. ## Source is inert', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('check and score ignore ## Source: no rabbit hole, no trust trigger, no warnings', () => {
+    // "payments", "deploy", "multi-tenant" and "Login with GitHub" live ONLY
+    // inside ## Source; none of them may fire.
+    const valid = validateBrief(SOURCE_BRIEF);
+    assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+    assert.deepEqual(valid.warnings, [], JSON.stringify(valid.warnings));
+    assert.deepEqual(valid.judgment.trustTriggers, []);
+
+    const score = scoreBrief(SOURCE_BRIEF);
+    assert.deepEqual(score.categories.rabbitHoles.detected, []);
+    assert.deepEqual(score.categories.rabbitHoles.acknowledged, []);
+    assert.deepEqual(score.judgment.trustTriggers, []);
+    assert.equal(score.score, 100);
+  });
+
+  test('export ignores ## Source in every format', () => {
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const out = exportBrief(SOURCE_BRIEF, { format });
+      assert.ok(!out.includes('Stripe'), `${format} must not carry ## Source text`);
+      assert.ok(!out.includes('someday'), `${format} must not carry ## Source text`);
+      assert.ok(!out.includes('## Source'), `${format} has no ## Source section`);
+    }
+  });
+
+  test('handoff --target raw never copies ## Source into PROTOTYPE.md', () => {
+    const brief = join(TMP_DIR, 'source-brief.md');
+    writeFileSync(brief, SOURCE_BRIEF);
+    const res = runB2i(['handoff', join(TMP_DIR, 'source-proj'), '--target', 'raw', '--brief', brief, '--dry-run']);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(!res.stdout.includes('Stripe'), 'the PROTOTYPE preview must not contain ## Source text');
+    assert.ok(!res.stdout.includes('## Source'), 'PROTOTYPE.md has no ## Source section');
+    assert.ok(existsSync(brief), 'a dry run never moves the brief');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Acknowledged rabbit holes: a RISK:/ASSUMPTION: line naming the same pattern
+// costs 5 points instead of 15, so a false alarm can be answered rather than
+// built around.
+// ---------------------------------------------------------------------------
+
+const ratingsDashboard = (risks) => `---
+schema: b2i-brief@1
+template: web
+distilled: Dashboard of App Store ratings for my iOS apps and gh token expiry
+---
+# Ratings Radar
+
+## Goal
+- Show App Store ratings for my iOS apps and whether the gh CLI authentication token is expired
+
+## Core flows
+1. List my iOS apps with their App Store ratings
+2. Show whether the gh CLI authentication token is expired
+
+## Out of scope
+- Desktop apps
+- Custom themes
+
+## Risks & assumptions
+${risks}
+`;
+
+describe('21. Score: acknowledged rabbit holes', () => {
+  test('unacknowledged hits keep costing 15 each and advertise the RISK: escape', () => {
+    const res = scoreBrief(ratingsDashboard('- RISK: sample data only'));
+    assert.deepEqual(res.categories.rabbitHoles.detected.map((d) => d.label), ['OAuth/SSO', 'Native app']);
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, []);
+    assert.equal(res.breakdown.rabbitHoles, 10, '40 - 2 x 15');
+    for (const label of ['OAuth/SSO', 'Native app']) {
+      assert.ok(
+        res.tips.some((t) => t.startsWith(`⚠️ Detected ${label}:`) && t.endsWith('; or name it in a RISK: line if it is a false alarm (-5)')),
+        JSON.stringify(res.tips)
+      );
+    }
+    assert.ok(!res.tips.some((t) => t.startsWith('◑ Acknowledged')));
+  });
+
+  test('a RISK:/ASSUMPTION: line naming the hit acknowledges it: -5, not -15', () => {
+    const res = scoreBrief(ratingsDashboard([
+      '- RISK: the "iOS apps" hit is a false alarm — a web dashboard about my iOS apps is not a native app',
+      '- ASSUMPTION: the gh CLI authentication token hit is a false alarm — the prototype only reads the expiry',
+    ].join('\n')));
+    // detected keeps ALL hits (acknowledged included) for existing consumers
+    assert.deepEqual(res.categories.rabbitHoles.detected.map((d) => d.label), ['OAuth/SSO', 'Native app']);
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, ['OAuth/SSO', 'Native app']);
+    assert.equal(res.breakdown.rabbitHoles, 30, '40 - 2 x 5');
+    assert.equal(res.score, 90);
+    assert.ok(res.tips.includes('◑ Acknowledged OAuth/SSO: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(res.tips.includes('◑ Acknowledged Native app: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(!res.tips.some((t) => t.startsWith('⚠️ Detected')), 'acknowledged hits are not re-reported as detected');
+  });
+
+  test('one acknowledged and one unacknowledged hit: 5 + 15', () => {
+    const res = scoreBrief(ratingsDashboard('- RISK: the "iOS apps" hit is a false alarm — a web dashboard about my iOS apps is not a native app'));
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, ['Native app']);
+    assert.equal(res.breakdown.rabbitHoles, 20, '40 - 5 - 15');
+    assert.ok(res.tips.includes('◑ Acknowledged Native app: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(res.tips.some((t) => t.startsWith('⚠️ Detected OAuth/SSO:')), JSON.stringify(res.tips));
+  });
+
+  test('a TRUST: line does not acknowledge a rabbit hole', () => {
+    const res = scoreBrief(ratingsDashboard('- TRUST: the gh CLI token stays on the local machine'));
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, []);
+    assert.equal(res.breakdown.rabbitHoles, 10, 'only RISK:/ASSUMPTION: lines acknowledge');
   });
 });

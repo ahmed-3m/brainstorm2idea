@@ -1,0 +1,8 @@
+Okay so, um, I keep losing track of which of my side
+projects actually have users. I have like eight repos on GitHub
+and some have stars, some have npm downloads, and honestly I just
+want one page that shows me which ones are alive. Maybe it pulls
+GitHub stars and npm weekly downloads. It would be cool if it also
+emailed me weekly. And eventually maybe it could suggest which
+project to kill. I'd probably build it as a little web dashboard.
+Login with GitHub would be nice but not needed.

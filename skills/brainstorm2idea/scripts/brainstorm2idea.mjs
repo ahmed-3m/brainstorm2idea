@@ -442,7 +442,7 @@ const safetyControlsIn = (line) =>
 export function scoreBrief(content) {
   const emptyCategories = {
     scope: { score: 0, max: 30, outOfScopeBullets: 0, thinOutOfScope: 0 },
-    rabbitHoles: { score: 0, max: 40, detected: [], mitigated: [], mocked: [] },
+    rabbitHoles: { score: 0, max: 40, detected: [], acknowledged: [], mitigated: [], mocked: [] },
     alignment: { score: 0, max: 30, risksTagged: false, notesLean: false, templateMismatch: null, thinItems: false },
   };
 
@@ -484,8 +484,21 @@ export function scoreBrief(content) {
   // 2. Rabbit-Hole Immunity (40 pts max)
   const activeScope = scrubScope(`${meta.name} ${goal} ${flows}`);
   const detectedRabbitHoles = [];
+  const acknowledgedRabbitHoles = [];
   const mitigatedRabbitHoles = [];
   const mockedRabbitHoles = [];
+  // An acknowledged rabbit hole: a RISK:/ASSUMPTION: line in Risks &
+  // assumptions matches the same RABBIT_HOLES pattern, so the author has
+  // already named it (usually to call the match a false alarm). Naming it
+  // costs 5 points instead of 15 — cutting it in Out of scope is still the
+  // full-credit answer. A TRUST: line is about who acts, not about the hit.
+  const risksContent = getSec(/^Risks/i);
+  const ackLines = risksContent
+    ? risksContent
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^[-*+]\s+(RISK:|ASSUMPTION:)/i.test(l))
+    : [];
   // With a trust boundary in scope, a scoped-out safety control is a gap, not a
   // mitigation: those bullets never credit a rabbit hole as quarantined.
   const safetyCut = new Set(valid.judgment.trustTriggers.length > 0 ? safetyBulletsOf(outOfScope) : []);
@@ -500,6 +513,7 @@ export function scoreBrief(content) {
   for (const rh of RABBIT_HOLES) {
     if (rh.pattern.test(activeScope)) {
       detectedRabbitHoles.push(rh);
+      if (ackLines.some((l) => rh.pattern.test(l))) acknowledgedRabbitHoles.push(rh);
       continue;
     }
     const cuts = mitigatingLines.filter((l) => rh.pattern.test(l));
@@ -508,12 +522,13 @@ export function scoreBrief(content) {
     else mitigatedRabbitHoles.push(rh);
   }
 
-  const penalty = detectedRabbitHoles.length * 15;
+  // 5 points per acknowledged hit, 15 per unacknowledged one, floored at 0.
+  const unacknowledgedCount = detectedRabbitHoles.length - acknowledgedRabbitHoles.length;
+  const penalty = acknowledgedRabbitHoles.length * 5 + unacknowledgedCount * 15;
   const rabbitHoleScore = Math.max(0, 40 - penalty);
 
   // 3. Template-Flow Alignment & Risk Awareness (30 pts max)
   let alignmentScore = 15; // base for valid template
-  const risksContent = getSec(/^Risks/i);
   const risksTagged = Boolean(risksContent) && /[-*+]\s+(ASSUMPTION:|RISK:)/i.test(risksContent);
   if (risksTagged) alignmentScore += 10;
   const notesContent = getSec(/^Notes$/i);
@@ -560,7 +575,11 @@ export function scoreBrief(content) {
 
   const tips = [];
   for (const drh of detectedRabbitHoles) {
-    tips.push(`⚠️ Detected ${drh.label}: ${drh.fix} (-15 pts)`);
+    if (acknowledgedRabbitHoles.includes(drh)) {
+      tips.push(`◑ Acknowledged ${drh.label}: named in Risks (-5 pts)`);
+    } else {
+      tips.push(`⚠️ Detected ${drh.label}: ${drh.fix} (-15 pts); or name it in a RISK: line if it is a false alarm (-5)`);
+    }
   }
   for (const mrh of mitigatedRabbitHoles) {
     tips.push(`✓ Mitigated ${mrh.label}: explicitly marked in Out of scope`);
@@ -615,7 +634,10 @@ export function scoreBrief(content) {
       rabbitHoles: {
         score: rabbitHoleScore,
         max: 40,
+        // detected keeps ALL hits (acknowledged included) so existing
+        // consumers keep working; acknowledged is the subset named in Risks.
         detected: detectedRabbitHoles.map((rh) => ({ label: rh.label, fix: rh.fix })),
+        acknowledged: acknowledgedRabbitHoles.map((rh) => rh.label),
         mitigated: mitigatedRabbitHoles.map((rh) => rh.label),
         mocked: mockedRabbitHoles.map((rh) => rh.label),
       },
@@ -1816,6 +1838,214 @@ function judgmentScaffold(template) {
   return md;
 }
 
+// ---------------------------------------------------------------------------
+// dump heuristics: classify a de-noised transcript into draft sections.
+// All deterministic regex/heuristics — no dependencies, no network, no LLM.
+// ---------------------------------------------------------------------------
+
+// Leading conversational filler, stripped from the FRONT of each line and each
+// sentence rather than dropping them — otherwise a single-line dump starting
+// with "Um," loses the entire idea.
+const FILLER_PREFIX = /^(?:(?:um|uh|er|like|you know|i mean|so|basically|actually|honestly|literally|hey|hi|hello|well|okay|ok|right|sure|yeah|yep|nope)\b[\s,:-]*)+/i;
+
+// Deferral language parks a sentence in ## Out of scope.
+const MAYBE = /\bmaybe\b/i;
+const DEFERRAL_MARKERS = [
+  MAYBE,
+  /\beventually\b/i,
+  /\bsomeday\b/i,
+  /\blater\b/i,
+  /\bv2\b/i,
+  /\bwould be (?:cool|nice|great)\b/i,
+  /\bnice to have\b/i,
+  /\bnot needed\b/i,
+  /\bcould also\b/i,
+  /\bdown the road\b/i,
+  /\bin the future\b/i,
+];
+
+// Want language pulls a sentence into ## Goal.
+const WANT_MARKERS = [
+  /\bI want\b/i,
+  /\bI need\b/i,
+  /\bjust want\b/i,
+  /\bI wish\b/i,
+  /\bit should\b/i,
+  /\bso I can\b/i,
+  /\blets me\b/i,
+  /\bwould let\b/i,
+  /\bone page that\b/i,
+  /\ba tool that\b/i,
+  /\ban app that\b/i,
+];
+
+// "Maybe" rescue: when "maybe" is the ONLY deferral marker, it often hedges a
+// feature rather than deferring it. The sentence is not deferred when it also
+// wants something, or when it matches "maybe + it/this/that + present-tense
+// verb" ("Maybe it pulls GitHub stars and npm weekly downloads" proposes the
+// core mechanism; "maybe it could suggest..." stays deferred — "could" is not
+// present tense).
+const HEDGED_FEATURE = /\bmaybe\s+(?:it|this|that)\s+(?:\w+\s+){0,2}\w+s\b/i;
+
+// Template guess when --template is absent: the keyword mentioned earliest in
+// the de-noised text wins (word-bounded), so "a CLI that also renders a web
+// dashboard" guesses cli. Bare everyday words misfire, so the map uses
+// phrases: "rest api", "web page", "npm package", "node module", "browser
+// extension". "one page that" counts as web.
+const TEMPLATE_GUESS_KEYWORDS = [
+  { template: 'web', keywords: ['dashboard', 'web app', 'website', 'web page', 'landing page', 'browser', 'frontend', 'browser extension', 'chrome extension', 'one page that'] },
+  { template: 'cli', keywords: ['cli', 'command line', 'command-line', 'terminal'] },
+  { template: 'api', keywords: ['api', 'endpoint', 'rest api', 'http server'] },
+  { template: 'worker', keywords: ['bot', 'cron', 'scheduled', 'daily job', 'background job', 'worker', 'watcher'] },
+  { template: 'library', keywords: ['library', 'npm package', 'python package', 'sdk', 'node module'] },
+];
+
+const guessTemplate = (denoised) => {
+  let best = null;
+  for (const { template, keywords } of TEMPLATE_GUESS_KEYWORDS) {
+    for (const keyword of keywords) {
+      const m = new RegExp(`\\b${keyword}\\b`, 'i').exec(denoised);
+      if (m && (best === null || m.index < best.index)) best = { template, keyword, index: m.index };
+    }
+  }
+  return best;
+};
+
+// A sentence ends at . ! ? followed by whitespace or end of line; a newline
+// ends a sentence too. The punctuation stays attached to the sentence it ends.
+const splitSentences = (text) => {
+  const sentences = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    for (const piece of line.split(/(?<=[.!?])\s+/)) {
+      const trimmed = piece.trim();
+      if (trimmed) sentences.push(trimmed);
+    }
+  }
+  return sentences;
+};
+
+const stripFiller = (s) => String(s || '').replace(FILLER_PREFIX, '').trim();
+const dropTrailingPeriod = (s) => String(s || '').replace(/\.$/, '');
+
+const isDeferredSentence = (sentence) => {
+  const hits = DEFERRAL_MARKERS.filter((re) => re.test(sentence));
+  if (hits.length === 0) return false;
+  // "Maybe" alone can hedge a want ("I just want a CLI, maybe with colors"):
+  // treat it as hedging, not deferring, when it is the only deferral marker
+  // and the sentence wants something (or is a maybe-it-pulls hedged feature).
+  if (hits.length === 1 && hits[0] === MAYBE) {
+    if (WANT_MARKERS.some((re) => re.test(sentence)) || HEDGED_FEATURE.test(sentence)) return false;
+  }
+  return true;
+};
+
+const isWantSentence = (sentence) =>
+  WANT_MARKERS.some((re) => re.test(sentence)) || HEDGED_FEATURE.test(sentence);
+
+// Scope creep is quarantined: a rabbit-hole sentence goes to ## Out of scope,
+// scrubbed the way the scorer scrubs active scope (sample data and "no"
+// mentions do not name a rabbit hole).
+const isRabbitHoleSentence = (sentence) =>
+  RABBIT_HOLES.some((rh) => rh.pattern.test(scrubScope(sentence)));
+
+// Hard-wrapped transcripts: join each paragraph's consecutive non-blank lines
+// with a single space before splitting sentences. A blank line, or a line that
+// starts a list item, stays a boundary. ## Source keeps the original line
+// breaks; only sentence extraction reflows.
+const LIST_ITEM_PREFIX = /^(?:[-*+]|\d+[.)])\s+/;
+
+const joinWrappedLines = (lines) => {
+  const out = [];
+  let buf = '';
+  const flush = () => {
+    if (buf) {
+      out.push(buf);
+      buf = '';
+    }
+  };
+  for (const line of lines) {
+    if (!line) {
+      flush();
+      out.push('');
+    } else if (LIST_ITEM_PREFIX.test(line)) {
+      flush();
+      out.push(line);
+    } else {
+      buf = buf ? `${buf} ${line}` : line;
+    }
+  }
+  flush();
+  return out;
+};
+
+// A list-item line is its own boundary, so its marker ("1. ", "- ") is
+// formatting, not sentence text.
+const stripListMarker = (s) => String(s || '').replace(LIST_ITEM_PREFIX, '').trim();
+
+// Clause breaks that may precede a want marker: the preamble before the want
+// ("I have like eight repos … and honestly I just want …") is context, not the
+// goal. Only a break that ENDS before the marker starts counts, so a " so "
+// break never eats its own "so I can" want marker.
+const CLAUSE_BREAKS = /(?:,\s|;\s|\s(?:and|but|so)\s)/gi;
+
+const trimGoalClause = (sentence) => {
+  let markerStart = -1;
+  for (const re of [...WANT_MARKERS, HEDGED_FEATURE]) {
+    const m = re.exec(sentence);
+    if (m && (markerStart === -1 || m.index < markerStart)) markerStart = m.index;
+  }
+  if (markerStart <= 0) return sentence;
+  let cut = -1;
+  let m;
+  while ((m = CLAUSE_BREAKS.exec(sentence)) !== null) {
+    if (m.index + m[0].length <= markerStart) cut = m.index + m[0].length;
+  }
+  return cut < 0 ? sentence : sentence.slice(cut).trim();
+};
+
+// Leading connectives, stripped from Goal and Out of scope bullets
+// ("And eventually…" -> "Eventually…"), capitalising the new first letter.
+const CONNECTIVE_PREFIX = /^(?:and|but|so|also|plus|then)\b[\s,:-]*/i;
+
+// After a clause trim the remainder can still start with a connective or
+// filler ("and honestly I just want…"): strip both, repeatedly.
+const stripFront = (s) => {
+  let out = String(s || '').trim();
+  for (;;) {
+    const next = out.replace(CONNECTIVE_PREFIX, '').replace(FILLER_PREFIX, '').trim();
+    if (next === out) return out;
+    out = next;
+  }
+};
+
+const capitalizeFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+// Goal bullet text: drop the preamble clause, strip connectives and filler
+// again, then a leading "Maybe " (a hedged feature reads as a statement:
+// "Maybe it pulls…" -> "It pulls…").
+const goalText = (sentence) => {
+  const trimmed = stripFront(trimGoalClause(sentence));
+  const text = trimmed.replace(/^maybe\b[\s,:-]*/i, '').trim() || trimmed;
+  return text === sentence ? text : capitalizeFirst(text);
+};
+
+// Out of scope bullet text: strip a leading connective, capitalise.
+const oosText = (sentence) => {
+  const stripped = stripFront(sentence);
+  return stripped === sentence ? stripped : capitalizeFirst(stripped);
+};
+
+// distilled: the Goal text with a leading "I (just|really)? (want|need)( to)? "
+// removed and the first letter capitalised; the un-stripped text is kept when
+// that would leave under 10 characters.
+const WANT_LEAD = /^i\s+(?:(?:just|really)\s+)?(?:want|need)(?:\s+to)?\s+/i;
+
+const distilledFromGoal = (goal) => {
+  const stripped = goal.replace(WANT_LEAD, '');
+  if (stripped === goal || [...stripped].length < 10) return goal;
+  return capitalizeFirst(stripped);
+};
+
 export function cmdDump(args) {
   const isJson = args.includes('--json');
   let outputPath = null;
@@ -1862,11 +2092,6 @@ export function cmdDump(args) {
   }
 
   // De-noise: strip leading conversational filler and meta-commentary.
-  // The filler is removed from the FRONT of a line rather than dropping the
-  // whole line — otherwise a single-line dump starting with "Um," loses
-  // the entire idea.
-  const FILLER_PREFIX = /^(?:(?:um|uh|er|like|you know|i mean|so|basically|actually|honestly|literally|hey|hi|hello|well|okay|ok|right|sure|yeah|yep|nope)\b[\s,:-]*)+/i;
-
   const lines = content.split(/\r?\n/);
   const kept = [];
   for (const line of lines) {
@@ -1881,16 +2106,68 @@ export function cmdDump(args) {
   }
 
   const denoised = kept.join('\n').trim();
+  // Hard-wrapped transcripts are reflowed per paragraph for sentence
+  // extraction; ## Source below keeps the original line breaks. The reflow
+  // reads the raw lines: stripping filler per line before joining would eat a
+  // mid-sentence word ("…features\nlike exports") wherever a wrap falls.
+  // Filler is stripped per sentence below instead.
+  const rawLines = lines.map((l) => l.trim());
+  const paragraphText = joinWrappedLines(rawLines).join('\n').trim();
 
-  // Extract a distilled one-liner (first meaningful sentence, capped at 200 chars)
-  const firstSentence = denoised
-    .split(/[.!?]\s+/)
-    .find((s) => s.trim().length > 10)
-    ?.trim() || denoised.slice(0, 100);
-  const distilled = [...quoteFrontmatterValue(firstSentence)].slice(0, 200).join('');
+  // Classify the sentences: deferrals and rabbit-hole sentences are
+  // quarantined into ## Out of scope (trailing period removed, leading
+  // connectives stripped), want sentences become ## Goal bullets (max 3, in
+  // order, preamble clause trimmed, "Maybe " dropped).
+  const sentences = splitSentences(paragraphText)
+    .map((s) => stripFiller(stripListMarker(s)))
+    .filter(Boolean);
+  const goalSentences = [];
+  const outOfScopeSentences = [];
+  for (const sentence of sentences) {
+    if (isDeferredSentence(sentence) || isRabbitHoleSentence(sentence)) {
+      outOfScopeSentences.push(oosText(dropTrailingPeriod(sentence)));
+    } else if (isWantSentence(sentence) && goalSentences.length < 3) {
+      goalSentences.push(goalText(sentence));
+    }
+  }
 
-  const chosenTemplate = template || 'none';
+  // distilled: the first want sentence's Goal text with its "I want " lead
+  // removed (capitalised), else the first substantive sentence.
+  const distilledSource = goalSentences[0]
+    ? distilledFromGoal(goalSentences[0])
+    : sentences.find((s) => s.length > 10) || sentences[0] || denoised.slice(0, 100);
+  const distilled = [...quoteFrontmatterValue(distilledSource)].slice(0, 200).join('');
+
+  // Template: an explicit --template wins; otherwise guess from the earliest
+  // keyword mention in the reflowed text, falling back to none.
+  let chosenTemplate = template;
+  let templateGuess = null;
+  if (!chosenTemplate) {
+    templateGuess = guessTemplate(paragraphText);
+    chosenTemplate = templateGuess ? templateGuess.template : 'none';
+  }
   const flowsHeader = chosenTemplate === 'library' ? '## Public API' : '## Core flows';
+
+  const goalSection = goalSentences.length > 0
+    ? goalSentences.map((s) => `- ${s}`).join('\n')
+    : '- TODO: Define the primary user problem and solution';
+  const outOfScopeSection = outOfScopeSentences.length > 0
+    ? outOfScopeSentences.map((s) => `- ${s}`).join('\n')
+    : '- TODO: Non-goals to exclude from prototype';
+  let risksSection = '- ASSUMPTION: Inferred from input dump; needs human confirmation';
+  if (templateGuess) {
+    risksSection += `\n- ASSUMPTION: template "${templateGuess.template}" guessed from "${templateGuess.keyword}"; change it if wrong`;
+  }
+  // Never lose input: the de-noised transcript rides along as a blockquote in
+  // ## Source. It is a section the parser keeps to itself — check, score,
+  // export and handoff read only their own headings, so it never counts as
+  // Notes and never reaches the rabbit-hole, trust or smell matchers.
+  const sourceQuote = denoised
+    ? denoised
+        .split(/\r?\n/)
+        .map((l) => (l.trim() ? `> ${l}` : '>'))
+        .join('\n')
+    : '';
 
   const draft = `---
 schema: ${SCHEMA_VERSION}
@@ -1900,22 +2177,24 @@ distilled: "${distilled}"
 # Draft Prototype
 
 ## Goal
-- TODO: Define the primary user problem and solution
+${goalSection}
 
 ${flowsHeader}
 1. TODO: Smallest demoable flow (1-3 numbered items)
 
 ## Out of scope
-- TODO: Non-goals to exclude from prototype
+${outOfScopeSection}
 
 ## Risks & assumptions
-- ASSUMPTION: Inferred from input dump; needs human confirmation
+${risksSection}
 
 ## Notes
 - Source: ${inputPath || 'stdin'}
 - De-noised by b2i dump; fill in all TODO sections before running b2i check.
 
-${judgmentScaffold(chosenTemplate)}`;
+${judgmentScaffold(chosenTemplate)}
+## Source
+${sourceQuote}`;
 
   const output = draft.trimEnd() + '\n';
 

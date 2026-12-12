@@ -42,7 +42,7 @@ Do not invoke `node --test tests/` directly — the npm script pins the exact su
 2. **Spawn safety.** Never spawn `.cmd`/`.bat` executables (e.g. bare `npx` on Windows) without `shell: true` (CVE-2024-27980); always pass argv arrays, never a shell string, everywhere else.
 3. **Schema stability.** `b2i-brief@1` and the 7 hard checks must not break. `VALID_TEMPLATES` (`web|api|cli|worker|library|none`) is the contract with `i2p new` — new idea archetypes belong in the `b2i spark` catalog, not in the template list.
 4. **Token discipline.** Compact verdicts; at most 3 failure notes per run; diff-sized edits.
-5. **Handoff safety.** Windows reserved-name/illegal-character guards on handoff dirs; the source brief is deleted only after a fully successful handoff.
+5. **Handoff safety.** Windows reserved-name/illegal-character guards on handoff dirs; the brief is MOVED into the project at `<dir>/brief.md` — copied there before the source is removed, and an existing `<dir>/brief.md` is never overwritten. Nothing is ever deleted.
 6. **Version consistency is test-enforced.** When releasing, bump together: engine `VERSION`, `package.json`, `.zcode-plugin/plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and (if present) `../marketplace.json`.
 
 ## Commit & PR conventions
@@ -52,10 +52,18 @@ Do not invoke `node --test tests/` directly — the npm script pins the exact su
 - Add tests for anything the engine does differently than before; the suite must stay green on Node 18/22/24 for both Linux and Windows (CI runs the matrix).
 - Direct pushes to `main` are allowed for maintainers, but a PR is preferred for anything non-trivial — CI runs the full matrix plus the packed-tarball smoke test.
 
+## Keyword patterns
+
+`RABBIT_HOLES` and `TRUST_TRIGGERS` trade false alarms against missed traps. The policy for changing them:
+
+- **A false alarm is answered by the acknowledgement path first,** not by loosening a regex. A `RISK:` or `ASSUMPTION:` line in `## Risks & assumptions` (a `TRUST:` line for trust triggers) names the hit in the brief — SKILL.md tells the agent to do this. Loosen a pattern only when the acknowledgement path cannot express the case.
+- **A missed trap may be added as a new entry,** phrase-shaped and word-bounded ("push notifications", "sync across devices"), never a bare everyday word ("notification", "sync", "map") that fires on innocent briefs.
+- **Any added or changed pattern needs, in the same PR, a phrase-table test:** phrases that must fire and look-alikes that must stay quiet. It must not move any pinned spark-seed or benchmark score — those are the regression net.
+
 ## Good first contributions
 
-- **New spark archetypes** (`SPARK_CATALOG` in the engine): add an entry, bump the pinned count in `tests/stress.test.mjs`, update the "30 curated archetypes" mentions in README/SKILL.md. Every archetype must pass `b2i check` 7/7 and score 100/100 — the stress suite enforces it.
-- **Rabbit-hole patterns** (`RABBIT_HOLES`): new patterns need a matching test brief and must not regress existing scores.
+- **New spark archetypes** (`SPARK_CATALOG` in the engine): add an entry, bump the pinned count in `tests/stress.test.mjs`, update the "40 curated archetypes" mentions in README/SKILL.md. Every archetype must pass `b2i check` 7/7 and score 100/100 — the stress suite enforces it.
+- **Rabbit-hole patterns** (`RABBIT_HOLES`): new entries follow the [Keyword patterns](#keyword-patterns) policy — phrase-shaped, word-bounded, phrase-table tested, and no pinned score may move.
 - **Docs and examples**: clearer README flows, more `b2i dump`/`b2i export` examples, translations of the SKILL protocol.
 
 Look for the [`good first issue`](https://github.com/ahmed-3m/brainstorm2idea/labels/good%20first%20issue) label, or ask in [Discussions](https://github.com/ahmed-3m/brainstorm2idea/discussions).

@@ -8,8 +8,8 @@ You have `brainstorm2idea` (`b2i`) available — a zero-dependency ideation-to-b
 ## Commands
 
 - `npx @ahmed-3m/brainstorm2idea check [brief]` — verify `brief.md` against the 7 hard rules of `b2i-brief@1`
-- `npx @ahmed-3m/brainstorm2idea handoff <dir> [--dry-run]` — lint brief, scaffold via `i2p new <dir>`, merge brief into `<dir>/PROTOTYPE.md`, and clean up `brief.md`
-- `npx @ahmed-3m/brainstorm2idea list` — print schema version (`b2i-brief@1`) and supported templates
+- `npx @ahmed-3m/brainstorm2idea handoff <dir> [--dry-run]` — lint brief, scaffold via `i2p new <dir>`, merge brief into `<dir>/PROTOTYPE.md`, and move the brief to `<dir>/brief.md` (the brief is never deleted)
+- `npx @ahmed-3m/brainstorm2idea list [dir]` — print schema version (`b2i-brief@1`) and supported templates, then rank the briefs in `./brief.md` + `./ideas/*.md` (ready first, by score)
 
 ## Workflow
 

@@ -22,13 +22,13 @@ b2i <command>
 - `check [brief|-] [--fix] [--json]` — run 7 hard lint checks on `brief.md` or stdin (compact verdict, max 3 failure notes); `--fix` rewrites mechanical issues in place (frontmatter value quoting, missing schema key, trailing whitespace — file paths only, never invents content)
 - `score [brief|-] [--json]` — compute 0–100 Doability & Rabbit-Hole score (grade A–F; exit 0 for any scoreable brief, exit 1 when the brief fails the 7 checks); `--json` includes structured per-category sub-scores (`categories.scope`, `categories.rabbitHoles`, `categories.alignment`) with the evidence behind each, plus an additive `judgment` object (`alternatives`, `trust`, `trustTriggers`, `scopedOutSafety`). Human output labels the number `Doability` and adds one `Not checked:` line when prior art or trust boundaries are open; relay that line to the user rather than presenting the score as a verdict on the idea
 - `spark [category] [--seed <id>] [--output <path>] [--force] [--json]` — browse 40 curated prototype archetypes or seed a complete `brief.md` (devtools, productivity, local-ai, automation, cli, web)
-- `init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]` — scaffold a starter `brief.md` with TODO sections (for humans working outside an agent; refuses to overwrite an existing brief)
+- `init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]` — scaffold a starter `brief.md` with TODO sections (for humans working outside an agent; refuses to overwrite an existing brief unless `--force`)
 - `dump [file|-] [--output <path>] [--force] [--json]` — de-noise a raw voice transcript or rambling dump into a draft brief skeleton
 - `export [brief|-] [--format prompt|issues|prd|json] [--output <path>] [--json]` — export approved brief to Agent Kickoff Prompt, GitHub Task Checklist, One-page PRD, or JSON
 - `handoff <dir> [--brief <path>] [--target i2p|raw] [--i2p <version|path>] [--dry-run] [--json]` — pre-flight check + scaffolding; (i2p target) validates the template against the live i2p template set when reachable, falling back to the shipped set offline; use a fresh, empty <dir> such as `./<slug>`, not `.`. The i2p target refuses a non-empty <dir> before calling i2p, and raw refuses to overwrite an existing PROTOTYPE.md:
   - `--target i2p` (default): invokes `i2p new <dir>`, then merges brief into `<dir>/PROTOTYPE.md`
   - `--target raw`: scaffolds standalone `<dir>/PROTOTYPE.md` with zero dependencies (for Python, Go, Rust, or non-i2p stacks)
-- `list [--json]` — print schema version (`b2i-brief@1`) and supported templates
+- `list [dir] [--json]` — print schema version (`b2i-brief@1`) and supported templates, then list the briefs found in `./brief.md` + `./ideas/*.md` (or `<dir>/*.md`, not recursive) with status (ready/draft), score, name, distilled — an ideas inbox, ready before draft, then score, then name
 
 ---
 
@@ -43,7 +43,7 @@ Before intake, check if `brief.md` exists in current directory. If present, ask 
 
 ### Dynamic Moves
 The journey is free — adapt to the idea:
-- **Reframe:** When the idea is ambiguous, propose 2–3 sharp alternative framings and let the human pick.
+- **Reframe:** When the idea is ambiguous, propose 2–3 sharp alternative framings and let the human pick. When they pick one, record each rejected framing as a `## Notes` bullet `Considered: <framing>; rejected because <reason>` (at most 2).
 - **Scope-cut:** Propose what to drop to reach prototype size. The limits (max 3 goals, max 3 core flows) are the doability mechanism.
 - **Doability challenge:** Push back when a flow cannot be demoed in a prototype.
 - **Zero-question mode:** If the user provides a detailed dump, go straight to a draft. Every unconfirmed detail becomes an `ASSUMPTION:` line.
@@ -55,11 +55,12 @@ Before drafting, resolve:
 2. Which `i2p` template fits (`web | api | cli | worker | library | none`) and why. A physical, offline or event idea (a café, a shop, a meetup) defaults to `template: none`; reframing it into an app is a new idea, so offer it as one multiple-choice option and use it only on the human's yes.
 3. **One product.** If the idea joins two deliverables that would each work alone (could you ship either half without the other?), pick one, park the other in `## Out of scope`, and say so. Don't merge them into "one tool that does both".
 4. The smallest demoable slice (`## Core flows`, 1–3 items). A mock of an out-of-scope item is still in scope: "checks out through a mock ledger" builds a checkout. Either cut the whole thing or count the mock as a flow; don't list only the real version as cut.
-5. The riskiest assumptions (`RISK:` / `ASSUMPTION:` lines).
-6. **Trust boundaries**, when scope merges, pushes, deploys or releases; holds a token, credential, secret or API key; runs tests, code or scripts; or involves an agent, webhook, CI workflow or payment. Answer four questions: (1) who acts, and with which credential; (2) what untrusted input reaches that actor; (3) what crosses a job/process boundary and is trusted on arrival; (4) who configures the tool, and can the thing being judged change that config. Spend at most 1 multiple-choice question on them (inside the 3–5 budget, hard cap 8); record the answers as `TRUST:` lines, or `ASSUMPTION:` lines when unconfirmed. Never park a safety control (sandbox, isolation, least privilege, secrets handling) in `## Out of scope` as if it were a feature: keep it, or write a `TRUST:` line saying how v0 is safe without it.
+5. **Demo and first test.** Write one `## Demo` bullet — a `Done when:` line naming what you can see or run when the prototype works — and a `## First test` bullet: the cheapest test of the riskiest assumption plus its `Kill if:` criterion. Infer both from the dialogue; mark unconfirmed parts as `ASSUMPTION:`; spend no extra question on them.
+6. The riskiest assumptions (`RISK:` / `ASSUMPTION:` lines).
+7. **Trust boundaries**, when scope merges, pushes, deploys or releases; holds a token, credential, secret or API key; runs tests, code or scripts; or involves an agent, webhook, CI workflow or payment. Answer four questions: (1) who acts, and with which credential; (2) what untrusted input reaches that actor; (3) what crosses a job/process boundary and is trusted on arrival; (4) who configures the tool, and can the thing being judged change that config. Spend at most 1 multiple-choice question on them (inside the 3–5 budget, hard cap 8); record the answers as `TRUST:` lines, or `ASSUMPTION:` lines when unconfirmed. Never park a safety control (sandbox, isolation, least privilege, secrets handling) in `## Out of scope` as if it were a feature: keep it, or write a `TRUST:` line saying how v0 is safe without it.
 
 Flows that cannot be demoed belong in `## Out of scope`. If the idea is not software-prototype doable, say so honestly and offer to reshape or output `template: none` (brief-only mode).
-Non-software idea (physical, offline, event): write `template: none`, finish with check + score + export — handoff will politely decline; do not force a software template. If your brief says the idea is physical but picks a software template, `check` warns (`physical idea:`).
+Non-software idea (physical, offline, event): write `template: none`, finish with check + score + `export --format prd` (or `--format json`) — `--format prompt` and `--format issues` refuse a non-software brief, and handoff will politely decline; do not force a software template. If your brief says the idea is physical but picks a software template, `check` warns (`physical idea:`).
 
 ### Fallback Rhythm (for vague ideas)
 1. Accept raw input without judgment.
@@ -82,6 +83,9 @@ When the user has no idea, asks what to build, or seeks inspiration ("I don't kn
 2. **Match Curated Archetypes:** Query `b2i spark <category>` (or search the 40 built-in archetypes) and present 2–3 sharp prototype seeds.
 3. **Seed & Review:** When the user picks a concept, output or seed the brief via `b2i spark --seed <id> --output ./brief.md`, verify with `b2i check` and `b2i score`, and present for approval.
 4. **Handoff:** Chain directly into `b2i handoff <dir>`.
+
+### Many Ideas at Once
+When the user is juggling several ideas, keep them all: write each as its own brief at `ideas/<slug>.md` (via `--output`, which creates the folder), compare them with `b2i list` (status, score and name per brief), and brief or hand off one idea at a time.
 
 ### Export Protocol (`/b2i-export`)
 When the user wants to hand off the brief to an external AI agent, project board, or product documentation:
@@ -121,6 +125,12 @@ distilled: Recipe box that lets cooks save recipes with tags and search them off
 ## Out of scope
 - Explicit non-goal (at least 1 required)
 
+## Demo
+- Done when: <what you can see or run when the prototype works> (optional, 1–2 bullets)
+
+## First test
+- Test: <cheapest check of the riskiest assumption>. Kill if: <result that ends the idea> (optional, 1–2 bullets)
+
 ## Risks & assumptions
 - RISK: ...
 - ASSUMPTION: inferred by the agent, not confirmed by human — strike or keep
@@ -136,7 +146,7 @@ distilled: Recipe box that lets cooks save recipes with tags and search them off
 - A rule every flow must obey, e.g. the change being judged never edits its own gate (optional, ≤5 bullets)
 ```
 
-The 7 hard checks never require `## Alternatives`; `b2i check` warns when it is missing, has fewer than 2 bullets, or a bullet lacks `Differs by:`. When the active scope (name, distilled, Goal, flows) matches a trust trigger (`TRUST_TRIGGERS`: merge/deploy, credentials, runs code, agent, webhook, CI/workflow, payment), `check` warns if `## Risks & assumptions` has no `TRUST:` line, and warns about each `## Out of scope` bullet that cuts a safety control (sandbox, isolation, containers, untrusted code, least privilege, permissions, secrets) unless a `TRUST:` line covers it. Neither moves the score. Both trust triggers and rabbit holes skip sample data (quoted strings inside code spans such as `parse('svc=payments')`, `key=value` tokens) and "no"/"zero" mentions ("zero API keys", "no auth"); "never merges without CI" still counts. When `## Out of scope` cuts only the real version of a rabbit hole ("represented by a mock ledger") while Goal/flows still build a mock, `score` reports it as `◐ Mocked` (`categories.rabbitHoles.mocked`), not as mitigated. `check` also warns (`two-product smell:`) when the brief justifies a merge ("one tool doing both jobs", "two tools in one"). `## Invariants` is optional and does not count toward the 3-flow cap; `check` warns above 5 bullets, and `score` tips you to add it when a trust trigger fires and the section is absent.
+The 7 hard checks never require `## Alternatives`; `b2i check` warns when it is missing, has fewer than 2 bullets, or a bullet lacks `Differs by:`. When the active scope (name, distilled, Goal, flows) matches a trust trigger (`TRUST_TRIGGERS`: merge/deploy, credentials, runs code, agent, webhook, CI/workflow, payment), `check` warns if `## Risks & assumptions` has no `TRUST:` line, and warns about each `## Out of scope` bullet that cuts a safety control (sandbox, isolation, containers, untrusted code, least privilege, permissions, secrets) unless a `TRUST:` line covers it. Neither moves the score. Both trust triggers and rabbit holes skip sample data (quoted strings inside code spans such as `parse('svc=payments')`, `key=value` tokens) and "no"/"zero" mentions ("zero API keys", "no auth"); "never merges without CI" still counts. When `## Out of scope` cuts only the real version of a rabbit hole ("represented by a mock ledger") while Goal/flows still build a mock, `score` reports it as `◐ Mocked` (`categories.rabbitHoles.mocked`), not as mitigated. `check` also warns (`two-product smell:`) when the brief justifies a merge ("one tool doing both jobs", "two tools in one"). `## Invariants` is optional and does not count toward the 3-flow cap; `check` warns above 5 bullets, and `score` tips you to add it when a trust trigger fires and the section is absent. `## Demo` ("done when" the prototype works) and `## First test` (cheapest test of the riskiest assumption + `Kill if:`) are optional 1–2 bullet sections: TODO placeholders in them never fail `check` and an unfilled section is never exported or handed off; `check` warns above 2 filled bullets, and a missing `## Demo` earns a `score` tip (the number never moves). `init` and `dump` scaffold both with a TODO each.
 
 ## Token Discipline
 - Edits are diff-sized; never re-print the full brief on minor tweaks.

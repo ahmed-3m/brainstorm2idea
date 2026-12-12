@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import {
   parseFrontmatter,
   parseSections,
+  extractListItems,
   validateBrief,
   mergeSectionsIntoPrototype,
   exportBrief,
@@ -18,6 +19,7 @@ import {
   VALID_TEMPLATES,
   SCHEMA_VERSION,
   VERSION,
+  SPARK_CATALOG,
 } from '../skills/brainstorm2idea/scripts/brainstorm2idea.mjs';
 
 const B2I_CLI = resolve('bin/b2i.mjs');
@@ -43,6 +45,16 @@ function runB2i(args, env = {}, input = null, cwd = undefined) {
     stderr: res.stderr || '',
     all: (res.stdout || '') + (res.stderr || ''),
   };
+}
+
+// Fill an init TODO draft with minimal real content so it can pass check and
+// be scored (distilled + the three scaffolded sections).
+function fillInitDraft(md) {
+  return md
+    .replace(/^distilled: ".*"$/m, 'distilled: "Zero-config local utility prototype"')
+    .replace('- TODO: Define the primary user problem this prototype solves', '- Parse markdown into titled sections')
+    .replace('1. TODO: Smallest demoable flow (1-3 numbered items)', '1. parseSections(markdownText) splits the document into sections')
+    .replace('- TODO: Non-goals to exclude from the prototype milestone', '- Full CommonMark rendering');
 }
 
 describe('1. Frontmatter Parser & Section Extraction', () => {
@@ -657,7 +669,7 @@ distilled: Mobile-first task manager
 
 ## Core flows
 1. Build native iOS and Android app
-2. Sync via push notifications
+2. Sync data over the local network
 
 ## Out of scope
 - Web fallback
@@ -1008,16 +1020,24 @@ describe('6. CLI Command: init', () => {
     if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  test('b2i init generates a schema-valid brief that passes check', () => {
+  test('b2i init generates a TODO draft that fails check only on placeholders', () => {
     const target = join(TMP_DIR, 'init-brief.md');
     const res = runB2i(['init', 'my-app', '--output', target]);
     assert.equal(res.code, 0);
     assert.match(res.stdout, /Brainstorm2idea init — SUCCESS/);
+    assert.match(res.stdout, /draft:\s+this is a TODO scaffold; b2i check fails until the TODOs are filled in/);
     assert.ok(existsSync(target), 'init writes the brief to disk');
 
     const content = readFileSync(target, 'utf8');
     const valid = validateBrief(content);
-    assert.equal(valid.ok, true, `generated brief must pass 7/7 (${valid.errors.join(', ')})`);
+    assert.equal(valid.ok, false, 'a TODO draft must fail check');
+    assert.equal(valid.total, 7, 'still 7 checks, no new one');
+    assert.equal(valid.passed, 3, 'schema, name and template pass; goal, flows, out-of-scope and distilled fail');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    assert.match(content, /distilled: "TODO: one-line pitch for my-app"/);
     assert.equal(valid.meta.template, 'cli');
     assert.equal(valid.meta.name, 'my-app');
   });
@@ -1032,8 +1052,12 @@ describe('6. CLI Command: init', () => {
     assert.doesNotMatch(content, /## Core flows/, 'library briefs must not use Core flows');
 
     const valid = validateBrief(content);
-    assert.equal(valid.ok, true);
+    assert.equal(valid.ok, false, 'library init output is a TODO draft too');
     assert.equal(valid.meta.template, 'library');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i init library brief scores without an alignment penalty', () => {
@@ -1041,8 +1065,8 @@ describe('6. CLI Command: init', () => {
     const res = runB2i(['init', 'mylib', '--template', 'library', '--output', target]);
     assert.equal(res.code, 0);
 
-    const score = scoreBrief(readFileSync(target, 'utf8'));
-    assert.equal(score.ok, true);
+    const score = scoreBrief(fillInitDraft(readFileSync(target, 'utf8')));
+    assert.equal(score.ok, true, `filled draft must pass check (${score.notes?.join(', ')})`);
     assert.equal(
       score.tips.some((t) => t.includes('should describe exported functions/API')),
       false,
@@ -1072,6 +1096,31 @@ describe('6. CLI Command: init', () => {
     assert.equal(readFileSync(target, 'utf8'), 'existing content', 'existing file is untouched');
   });
 
+  test('b2i init twice without --force fails and keeps the file; --force overwrites', () => {
+    const target = join(TMP_DIR, 'force-brief.md');
+    const first = runB2i(['init', 'my-app', '--output', target]);
+    assert.equal(first.code, 0, first.all);
+    const draft = readFileSync(target, 'utf8');
+
+    // A second init without --force refuses — same wording as spark and dump —
+    // and leaves the existing brief exactly as it was.
+    const second = runB2i(['init', 'my-app', '--output', target]);
+    assert.equal(second.code, 1);
+    assert.match(second.all, /brief already exists.*pass --force to overwrite it/);
+    assert.equal(readFileSync(target, 'utf8'), draft, 'the file is untouched without --force');
+
+    // With --force the scaffold replaces the existing brief.
+    const forced = runB2i(['init', 'other-app', '--output', target, '--force']);
+    assert.equal(forced.code, 0, forced.all);
+    const overwritten = readFileSync(target, 'utf8');
+    assert.notEqual(overwritten, draft, 'the brief was overwritten');
+    assert.match(overwritten, /^schema: b2i-brief@1/m);
+    assert.match(overwritten, /# other-app/);
+    const valid = validateBrief(overwritten);
+    assert.equal(valid.ok, false, 'still a TODO draft');
+    assert.ok(valid.errors.every((e) => /TODO placeholder/.test(e)), 'schema-shaped after --force');
+  });
+
   test('b2i init --json outputs a machine-readable payload', () => {
     const target = join(TMP_DIR, 'init-json.md');
     const res = runB2i(['init', 'my-app', '--output', target, '--json']);
@@ -1093,7 +1142,12 @@ describe('6. CLI Command: init', () => {
       meta.distilled.includes('cool'),
       `distilled must retain the full name, got "${meta.distilled}"`
     );
-    assert.equal(validateBrief(content).ok, true, 'quoted names still produce a valid brief');
+    const valid = validateBrief(content);
+    assert.equal(valid.ok, false, 'quoted-name init output is still a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `quoted names still produce a schema-shaped draft (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i init preserves the H1 name verbatim (quotes included)', () => {
@@ -1113,13 +1167,18 @@ describe('6. CLI Command: init', () => {
     assert.equal(existsSync(target), false, 'no brief is written for a rejected name');
   });
 
-  test('b2i init output always passes the 7 check rules', () => {
+  test('b2i init output fails check only on TODO placeholders, for every template', () => {
     for (const template of VALID_TEMPLATES) {
       const target = join(TMP_DIR, `init-selfcheck-${template}.md`);
       const res = runB2i(['init', 'my-app', '--template', template, '--output', target]);
       assert.equal(res.code, 0, `init --template ${template} must succeed`);
       const valid = validateBrief(readFileSync(target, 'utf8'));
-      assert.equal(valid.ok, true, `init --template ${template} output must pass 7/7 (${valid.errors.join(', ')})`);
+      assert.equal(valid.total, 7, `init --template ${template}: still 7 checks`);
+      assert.equal(valid.ok, false, `init --template ${template} output is a TODO draft`);
+      assert.ok(
+        valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+        `init --template ${template} must fail only on placeholders (${valid.errors.join(', ')})`
+      );
     }
   });
 });
@@ -1134,14 +1193,20 @@ describe('7. CLI Command: dump', () => {
     if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  test('b2i dump reads stdin and emits a valid draft brief', () => {
+  test('b2i dump reads stdin and emits a draft brief that fails check on TODOs', () => {
     const res = runB2i(['dump', '-'], {}, 'Um, so I want to build a recipe box that saves recipes with tags and searches them offline.');
     assert.equal(res.code, 0);
     assert.match(res.stdout, /schema: b2i-brief@1/);
     assert.match(res.stdout, /# Draft Prototype/);
 
     const valid = validateBrief(res.stdout);
-    assert.equal(valid.ok, true, `dump output must pass 7/7 (${valid.errors.join(', ')})`);
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    // The distilled one-liner is real content extracted from the transcript.
+    assert.ok(!valid.errors.some((e) => e.startsWith('distilled:')));
   });
 
   test('b2i dump strips conversational filler from the distilled line', () => {
@@ -1165,7 +1230,13 @@ describe('7. CLI Command: dump', () => {
     const res = runB2i(['dump', '-', '--output', target], {}, 'Build a tool that tallies lines of code per file extension.');
     assert.equal(res.code, 0);
     assert.ok(existsSync(target), 'dump writes the draft to disk');
-    assert.equal(validateBrief(readFileSync(target, 'utf8')).ok, true);
+    assert.match(res.stdout, /draft:\s+this is a TODO scaffold; b2i check fails until the TODOs are filled in/);
+    const valid = validateBrief(readFileSync(target, 'utf8'));
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
   });
 
   test('b2i dump exits 1 on a missing input file', () => {
@@ -1273,10 +1344,10 @@ distilled: Plant tracker web app
 - Track plant watering as well as generate plant care calendars.
 
 ## Core flows
-1. Tap watered
+1. Tap the plant's watered button
 
 ## Out of scope
-- Payments
+- Push notifications
 - User accounts
 
 ## Risks & assumptions
@@ -1671,8 +1742,13 @@ describe('13. Judgment: new sections survive handoff and export', () => {
       assert.equal(res.code, 0, res.all);
       const md = readFileSync(out, 'utf8');
       assert.match(md, /## Alternatives\n- TODO: /, `init --template ${template}`);
-      assert.equal(validateBrief(md).ok, true);
-      assert.equal(validateBrief(md).judgment.alternatives, 'thin');
+      const valid = validateBrief(md);
+      assert.equal(valid.ok, false, 'init output is a TODO draft');
+      assert.ok(
+        valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+        `only placeholder errors allowed (${valid.errors.join(', ')})`
+      );
+      assert.equal(valid.judgment.alternatives, 'thin');
     }
     const dump = runB2i(['dump', '-'], {}, 'A tool that renames photos by the date they were taken.');
     assert.equal(dump.code, 0, dump.all);
@@ -1791,7 +1867,7 @@ ${extra}`;
       template: 'cli',
       goal: '- Tail a JSON log file and group errors by service',
       flows: "1. Parse a line such as `parseLogLine('ts=1 svc=payments msg=\"payment failed\"')` into fields\n2. Print counts for svc=billing and level=error lines",
-      oos: '- Remote log shipping\n- Dashboards',
+      oos: '- Remote log shipping\n- Live dashboards and charts',
     });
     const res = scoreBrief(md);
     assert.deepEqual(res.categories.rabbitHoles.detected, []);
@@ -1856,7 +1932,7 @@ ${extra}`;
     const md = brief({
       goal: '- Run bring-one-take-one swaps',
       flows: '1. Donate a book',
-      oos: '- Coffee point-of-sale\n- Accounts',
+      oos: '- Coffee point-of-sale\n- Loyalty accounts and stamps',
       risks: '- ASSUMPTION: the physical café itself is not software-prototypeable; v0 targets its swap desk',
     });
     const res = scoreBrief(md);
@@ -1987,4 +2063,1424 @@ describe('15. Judgment: trust-trigger phrase table', () => {
       assert.deepEqual(firing(phrase), []);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// The check gate: a TODO scaffold is a draft, not a brief. Placeholders in
+// Goal, flows, Out of scope or distilled fail check, so init/dump output,
+// export and handoff all refuse until the TODOs are filled in.
+// ---------------------------------------------------------------------------
+
+const draftWith = ({ goal, flows, oos, distilled } = {}) => `---
+schema: b2i-brief@1
+template: cli
+distilled: ${distilled ?? 'A real one-line pitch'}
+---
+# Placeholder Tests
+
+## Goal
+${goal ?? '- Track plant watering dates reliably'}
+
+## Core flows
+${flows ?? '1. Tap the watered button and see the next due date'}
+
+## Out of scope
+${oos ?? '- User accounts and authentication'}
+`;
+
+describe('16. TODO placeholder gate', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('a TODO placeholder in Goal, flows or Out of scope is a hard error', () => {
+    const cases = [
+      [{ goal: '- TODO: Define the primary user problem' }, 'goal: 1 TODO placeholder left (fill it in or delete it)'],
+      [{ flows: '1. TODO: Smallest demoable flow' }, 'flows: 1 TODO placeholder left (fill it in or delete it)'],
+      [{ oos: '- TODO: Non-goals to exclude' }, 'out-of-scope: 1 TODO placeholder left (fill it in or delete it)'],
+    ];
+    for (const [patch, expected] of cases) {
+      const res = validateBrief(draftWith(patch));
+      assert.equal(res.ok, false, JSON.stringify(patch));
+      assert.deepEqual(res.errors, [expected]);
+      assert.equal(res.total, 7, 'still 7 checks, no new one');
+      assert.equal(res.passed, 6);
+    }
+  });
+
+  test('multiple TODO placeholders are counted per section', () => {
+    const res = validateBrief(draftWith({ oos: '- TODO: Non-goal one\n- TODO: Non-goal two' }));
+    assert.deepEqual(res.errors, ['out-of-scope: 2 TODO placeholders left (fill it in or delete it)']);
+  });
+
+  test('a distilled one-liner starting with TODO fails check 7', () => {
+    const res = validateBrief(draftWith({ distilled: 'TODO: one-line pitch for the app' }));
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.errors, ['distilled: still a TODO placeholder']);
+  });
+
+  test('one real goal plus one TODO goal still fails', () => {
+    const res = validateBrief(draftWith({ goal: '- Track plant watering dates reliably\n- TODO: Define the secondary goal' }));
+    assert.equal(res.ok, false, 'a leftover placeholder fails the check even beside real content');
+    assert.deepEqual(res.errors, ['goal: 1 TODO placeholder left (fill it in or delete it)']);
+  });
+
+  test('TODO placeholders never count toward the bullet minimums', () => {
+    // Three TODO flows would pass the old "1-3 numbered items" rule.
+    const res = validateBrief(draftWith({ flows: '1. TODO: Flow one\n2. TODO: Flow two\n3. TODO: Flow three' }));
+    assert.deepEqual(res.errors, ['flows: 3 TODO placeholders left (fill it in or delete it)']);
+  });
+
+  test('export refuses a TODO draft in every format', () => {
+    const target = join(TMP_DIR, 'export-draft.md');
+    const init = runB2i(['init', 'demo-app', '--output', target]);
+    assert.equal(init.code, 0);
+    const draft = readFileSync(target, 'utf8');
+
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const res = runB2i(['export', target, '--format', format]);
+      assert.equal(res.code, 1, `--format ${format} must refuse a TODO draft`);
+      assert.match(res.all, /cannot export invalid brief/);
+      assert.match(res.all, /TODO placeholder/);
+    }
+    assert.throws(() => exportBrief(draft, { format: 'prompt' }), /TODO placeholder/);
+    assert.equal(existsSync(target), true, 'the draft is not consumed');
+  });
+
+  test('handoff refuses a TODO draft for both targets, dry runs included', () => {
+    const draft = join(TMP_DIR, 'handoff-draft.md');
+    const init = runB2i(['init', 'demo-app', '--output', draft]);
+    assert.equal(init.code, 0);
+
+    for (const target of ['i2p', 'raw']) {
+      for (const flags of [[], ['--dry-run']]) {
+        const res = runB2i(['handoff', join(TMP_DIR, 'refused'), '--target', target, '--brief', draft, '--i2p', MOCK_I2P, ...flags]);
+        assert.equal(res.code, 1, `--target ${target} ${flags.join(' ')} must refuse the draft`);
+        assert.match(res.all, /TODO placeholder/);
+        assert.match(res.all, /Handoff aborted/);
+      }
+    }
+    assert.ok(existsSync(draft), 'the draft is never consumed');
+    assert.equal(existsSync(join(TMP_DIR, 'refused')), false, 'nothing is scaffolded');
+  });
+});
+
+describe('17. Thin content', () => {
+  const NONSENSE = `---
+schema: b2i-brief@1
+template: cli
+distilled: Nonsense brief with real words
+---
+# Nonsense
+
+## Goal
+- things
+
+## Core flows
+1. do it
+
+## Out of scope
+- a
+- b
+
+## Risks & assumptions
+- RISK: c
+`;
+
+  test('thin items warn but never fail check', () => {
+    const res = validateBrief(NONSENSE);
+    assert.equal(res.ok, true, 'thin content is a warning, not an error');
+    assert.equal(res.passed, 7);
+    assert.ok(res.warnings.includes('thin: "things" is too short to build from; say who does what'));
+    assert.ok(res.warnings.includes('thin: "do it" is too short to build from; say who does what'));
+    assert.ok(res.warnings.includes('thin: "a" is too short to cut scope; say what is excluded'));
+    assert.ok(res.warnings.includes('thin: "b" is too short to cut scope; say what is excluded'));
+  });
+
+  test('a backtick code span counts as one word, so a bare span is thin', () => {
+    const res = validateBrief(draftWith({ flows: '1. `deploy(target)`' }));
+    assert.ok(res.warnings.some((w) => w.startsWith('thin: "`deploy(target)`" is too short to build from')));
+    // A code span beside real words is not thin.
+    const ok = validateBrief(draftWith({ flows: '1. Run `deploy(target)` against the staging build' }));
+    assert.ok(!ok.warnings.some((w) => w.startsWith('thin:')));
+  });
+
+  test('the nonsense brief scores at most 60', () => {
+    const res = scoreBrief(NONSENSE);
+    assert.equal(res.ok, true);
+    assert.ok(res.score <= 60, `nonsense brief scored ${res.score}`);
+    assert.equal(res.breakdown.scope, 0, 'thin Out of scope bullets never count toward the scope score');
+    assert.equal(res.categories.scope.thinOutOfScope, 2);
+    assert.equal(res.categories.scope.outOfScopeBullets, 2, 'existing key keeps the raw bullet count');
+    assert.equal(res.categories.alignment.thinItems, true);
+  });
+
+  test('a solid brief has no thin warnings and full categories keys', () => {
+    const res = scoreBrief(readFileSync(join(FIXTURES_DIR, 'devloop-fixed.md'), 'utf8'));
+    assert.equal(res.score, 100);
+    assert.equal(res.categories.alignment.thinItems, false);
+    assert.equal(res.categories.scope.thinOutOfScope, 0);
+  });
+});
+
+describe('18. Handoff moves the brief into the project', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('the brief lands in <dir>/brief.md byte-identical, for both targets', () => {
+    for (const target of ['i2p', 'raw']) {
+      const dir = join(TMP_DIR, `moved-${target}`);
+      const brief = join(TMP_DIR, `brief-${target}.md`);
+      copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+      const original = readFileSync(brief);
+
+      const res = runB2i(['handoff', dir, '--target', target, '--brief', brief, '--i2p', MOCK_I2P]);
+      assert.equal(res.code, 0, `${target}: ${res.all}`);
+      assert.equal(existsSync(brief), false, `${target}: the source is removed after the move`);
+      const moved = join(dir, 'brief.md');
+      assert.ok(existsSync(moved), `${target}: <dir>/brief.md is written`);
+      assert.ok(readFileSync(moved).equals(original), `${target}: the copy is byte-identical, frontmatter included`);
+      assert.equal(validateBrief(readFileSync(moved, 'utf8')).ok, true, `${target}: the moved brief still passes check`);
+      assert.match(res.stdout, /brief:\s+[^\n]*brief\.md \(moved from /, `${target}: the output names the destination`);
+    }
+  });
+
+  test('handoff --json reports briefPath with the new location', () => {
+    const dir = join(TMP_DIR, 'json-moved');
+    const brief = join(TMP_DIR, 'json-brief.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+    const res = runB2i(['handoff', dir, '--target', 'raw', '--brief', brief, '--json']);
+    assert.equal(res.code, 0, res.all);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.briefPath, join(dir, 'brief.md'));
+    assert.equal(existsSync(parsed.briefPath), true);
+  });
+
+  test('an existing <dir>/brief.md is never overwritten and the source stays', () => {
+    // Raw target
+    const dir = join(TMP_DIR, 'occupied-raw');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'brief.md'), 'a pre-existing brief\n');
+    const brief = join(TMP_DIR, 'occupied-brief.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+    const original = readFileSync(brief);
+
+    const res = runB2i(['handoff', dir, '--target', 'raw', '--brief', brief]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(brief), 'the source brief is left in place');
+    assert.ok(readFileSync(brief).equals(original), 'the source brief is untouched');
+    assert.equal(readFileSync(join(dir, 'brief.md'), 'utf8'), 'a pre-existing brief\n', 'never overwritten');
+    assert.ok(existsSync(join(dir, 'PROTOTYPE.md')), 'the rest of the handoff still succeeded');
+    assert.match(res.stdout, /brief\.md already exists — source brief left at/);
+
+    // i2p target via a custom command (the only i2p path allowed into a
+    // non-empty dir): same rule, and --json points at the untouched source.
+    const i2pDir = join(TMP_DIR, 'occupied-i2p');
+    mkdirSync(i2pDir, { recursive: true });
+    writeFileSync(join(i2pDir, 'brief.md'), 'a pre-existing brief\n');
+    const shim = join(TMP_DIR, 'scaffold-shim.mjs');
+    writeFileSync(shim, `import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+const dir = resolve(process.cwd(), process.argv[2]);
+mkdirSync(dir, { recursive: true });
+writeFileSync(join(dir, 'PROTOTYPE.md'), '# Prototype spec\\n\\n## Goal\\n-\\n\\n## Core flows\\n1.\\n\\n## Out of scope\\n-\\n');
+`);
+    const i2pBrief = join(TMP_DIR, 'occupied-brief-i2p.md');
+    copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), i2pBrief);
+    const resI2p = runB2i(['handoff', i2pDir, '--brief', i2pBrief, '--json'], { B2I_HANDOFF_CMD: `node ${shim}` });
+    assert.equal(resI2p.code, 0, resI2p.all);
+    assert.ok(existsSync(i2pBrief), 'i2p: the source brief is left in place');
+    assert.equal(readFileSync(join(i2pDir, 'brief.md'), 'utf8'), 'a pre-existing brief\n');
+    assert.equal(JSON.parse(resI2p.stdout).briefPath, i2pBrief, '--json points at the untouched source');
+  });
+
+  test('dry runs never move the brief', () => {
+    for (const target of ['i2p', 'raw']) {
+      const brief = join(TMP_DIR, `dry-brief-${target}.md`);
+      copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+      const res = runB2i(['handoff', join(TMP_DIR, `dry-${target}`), '--target', target, '--brief', brief, '--i2p', MOCK_I2P, '--dry-run']);
+      assert.equal(res.code, 0, res.all);
+      assert.ok(existsSync(brief), `${target}: the brief is untouched by a dry run`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// b2i dump: sentence classification, template guess, ## Source transcript.
+// Deterministic heuristics only; the draft still fails check on the flows TODO.
+// ---------------------------------------------------------------------------
+
+const dumpResult = (input, extraArgs = []) => {
+  const res = runB2i(['dump', '-', ...extraArgs], {}, input);
+  assert.equal(res.code, 0, res.all);
+  const { meta, body } = parseFrontmatter(res.stdout);
+  const { sections } = parseSections(body);
+  return { meta, sections, stdout: res.stdout };
+};
+
+describe('19. dump: transcript classification', () => {
+  test('the memo fixture: wants/hedges/deferrals split, web guess, ## Source, flows-only TODO', () => {
+    const res = runB2i(['dump', join(FIXTURES_DIR, 'dump-memo.txt')]);
+    assert.equal(res.code, 0, res.all);
+    const { meta } = parseFrontmatter(res.stdout);
+    const { sections } = parseSections(parseFrontmatter(res.stdout).body);
+
+    // Template guessed from the earliest keyword mention ("one page that" < "dashboard")
+    assert.equal(meta.template, 'web');
+    assert.match(res.stdout, /- ASSUMPTION: template "web" guessed from "one page that"; change it if wrong/);
+
+    // distilled: the want clause with its "I just want " lead removed, capitalised
+    assert.equal(meta.distilled, 'One page that shows me which ones are alive.');
+
+    // Goal: the want clause (preamble trimmed) plus the de-hedged feature
+    assert.deepEqual(extractListItems(sections['Goal']), [
+      'I just want one page that shows me which ones are alive.',
+      'It pulls GitHub stars and npm weekly downloads.',
+    ]);
+
+    // Out of scope: weekly email, kill suggestions, GitHub login (periods and
+    // leading connectives removed, new first letter capitalised)
+    assert.deepEqual(extractListItems(sections['Out of scope']), [
+      'It would be cool if it also emailed me weekly',
+      'Eventually maybe it could suggest which project to kill',
+      'Login with GitHub would be nice but not needed',
+    ]);
+
+    // ## Source keeps the whole de-noised transcript as a blockquote
+    assert.ok(sections.Source, '## Source parses as its own section');
+    for (const fragment of [
+      'I keep losing track of which of my side projects actually have users',
+      'just want one page that shows me which ones are alive',
+      'Maybe it pulls GitHub stars and npm weekly downloads',
+      'It would be cool if it also emailed me weekly',
+      'little web dashboard',
+      'Login with GitHub would be nice but not needed',
+    ]) {
+      assert.ok(sections.Source.includes(`> `) && sections.Source.includes(fragment), `## Source keeps "${fragment}"`);
+    }
+
+    // Still a draft: fails check ONLY on the flows TODO
+    const valid = validateBrief(res.stdout);
+    assert.equal(valid.ok, false, 'a dump draft still fails check');
+    assert.deepEqual(
+      valid.errors,
+      ['flows: 1 TODO placeholder left (fill it in or delete it)'],
+      `only the flows TODO may fail (${valid.errors.join(', ')})`
+    );
+  });
+
+  test('a hard-wrapped memo yields the same Goal, Out of scope, template and distilled', () => {
+    const read = (fixture) => {
+      const res = runB2i(['dump', join(FIXTURES_DIR, fixture)]);
+      assert.equal(res.code, 0, res.all);
+      const { meta } = parseFrontmatter(res.stdout);
+      const { sections } = parseSections(parseFrontmatter(res.stdout).body);
+      return { meta, sections };
+    };
+    const oneLine = read('dump-memo.txt');
+    const wrapped = read('dump-memo-wrapped.txt');
+
+    assert.equal(wrapped.meta.template, oneLine.meta.template, 'template: web, guessed the same way');
+    assert.equal(wrapped.meta.distilled, oneLine.meta.distilled);
+    assert.deepEqual(extractListItems(wrapped.sections['Goal']), extractListItems(oneLine.sections['Goal']));
+    assert.deepEqual(extractListItems(wrapped.sections['Out of scope']), extractListItems(oneLine.sections['Out of scope']));
+
+    // ## Source keeps the original hard-wrapped line breaks (not reflowed)
+    const sourceLines = wrapped.sections.Source.split(/\r?\n/);
+    assert.ok(sourceLines.length > 1, 'the wrapped transcript keeps its line breaks');
+    assert.ok(sourceLines.every((l) => l.startsWith('> ')), JSON.stringify(sourceLines.slice(0, 2)));
+  });
+
+  test('hard-wrapped input: lines join mid-sentence and bare "rest" no longer guesses api', () => {
+    const input = 'So the rest of the team keeps asking me who paid for the pitch.\nI want a page where the captain posts the\ncost and everyone marks themselves paid.\nMaybe later it could send reminders.';
+    const { meta, sections } = dumpResult(input);
+    assert.equal(meta.template, 'none', 'no api guess from bare "rest"');
+    // the want sentence joins across the line break, whole
+    assert.deepEqual(extractListItems(sections['Goal']), [
+      'I want a page where the captain posts the cost and everyone marks themselves paid.',
+    ]);
+    assert.deepEqual(extractListItems(sections['Out of scope']), ['Maybe later it could send reminders']);
+    assert.equal(meta.distilled, 'A page where the captain posts the cost and everyone marks themselves paid.');
+  });
+
+  test('blank lines and list-item lines stay paragraph boundaries', () => {
+    const para = dumpResult('I want a page that lists my repos\nand their stars.\n\nMaybe it could email weekly.');
+    assert.deepEqual(extractListItems(para.sections['Goal']), ['I want a page that lists my repos and their stars.']);
+    assert.ok(extractListItems(para.sections['Out of scope']).includes('Maybe it could email weekly'));
+
+    const listy = dumpResult('I want a page that lists my repos\nand their stars.\n- maybe email weekly');
+    assert.deepEqual(extractListItems(listy.sections['Goal']), ['I want a page that lists my repos and their stars.']);
+    // the list item stays its own boundary, and its marker is formatting
+    assert.ok(extractListItems(listy.sections['Out of scope']).includes('maybe email weekly'));
+  });
+
+  test('every deferral marker parks its sentence in ## Out of scope', () => {
+    const cases = [
+      ['Maybe we add team workspaces.', 'Maybe we add team workspaces'],
+      ['Eventually it suggests which projects to kill.', 'Eventually it suggests which projects to kill'],
+      ['Someday it syncs with the cloud.', 'Someday it syncs with the cloud'],
+      ['Full theming lands later.', 'Full theming lands later'],
+      ['Offline mode arrives in v2.', 'Offline mode arrives in v2'],
+      ['It would be cool if it also emailed me.', 'It would be cool if it also emailed me'],
+      ['Dark mode would be nice.', 'Dark mode would be nice'],
+      ['Keyboard shortcuts are nice to have.', 'Keyboard shortcuts are nice to have'],
+      ['Login with GitHub is not needed.', 'Login with GitHub is not needed'],
+      ['It could also generate invoices.', 'It could also generate invoices'],
+      ['Translations come down the road.', 'Translations come down the road'],
+      ['Real-time chat arrives in the future.', 'Real-time chat arrives in the future'],
+    ];
+    for (const [sentence, item] of cases) {
+      const { sections } = dumpResult(`I want a page that lists my repos. ${sentence}`);
+      const oos = extractListItems(sections['Out of scope']);
+      assert.ok(oos.includes(item), `"${sentence}" -> Out of scope, got ${JSON.stringify(oos)}`);
+      const goal = extractListItems(sections['Goal']);
+      assert.ok(!goal.some((g) => g.includes(item)), `"${sentence}" must not land in Goal`);
+    }
+  });
+
+  test('a maybe-only want or hedged feature is hedging, not deferring', () => {
+    // want marker + "maybe" and nothing else: hedging
+    const want = dumpResult('I just want a CLI, maybe with colors.');
+    assert.deepEqual(extractListItems(want.sections['Goal']), ['I just want a CLI, maybe with colors.']);
+    assert.match(want.sections['Out of scope'], /^- TODO:/);
+    // distilled drops the "I just want " lead and capitalises
+    assert.equal(want.meta.distilled, 'A CLI, maybe with colors.');
+
+    // "maybe + it/this + present-tense verb" proposes the mechanism; a Goal
+    // bullet reads as a statement, so its leading "Maybe " is stripped
+    const hedged = dumpResult('Maybe it pulls GitHub stars and npm weekly downloads.');
+    assert.deepEqual(extractListItems(hedged.sections['Goal']), ['It pulls GitHub stars and npm weekly downloads.']);
+    assert.match(hedged.sections['Out of scope'], /^- TODO:/);
+
+    // "maybe it could suggest" has no present-tense verb: still a deferral
+    const could = dumpResult('Maybe it could suggest which project to kill.');
+    assert.ok(extractListItems(could.sections['Out of scope']).includes('Maybe it could suggest which project to kill'));
+    assert.match(could.sections['Goal'], /^- TODO:/);
+
+    // a deferral marker beside "maybe" defers even a want
+    const eventually = dumpResult('Eventually I want a mobile app.');
+    assert.ok(extractListItems(eventually.sections['Out of scope']).includes('Eventually I want a mobile app'));
+  });
+
+  test('a want marker after a clause break trims the preamble', () => {
+    const trimmed = dumpResult('I have eight repos and I just want a page that shows stars.');
+    assert.deepEqual(extractListItems(trimmed.sections['Goal']), ['I just want a page that shows stars.']);
+    assert.equal(trimmed.meta.distilled, 'A page that shows stars.');
+
+    // a break that only ends AT the marker never eats it: " so I can " is
+    // itself the want marker
+    const soThat = dumpResult('It reads my notes so I can search them.');
+    assert.deepEqual(extractListItems(soThat.sections['Goal']), ['It reads my notes so I can search them.']);
+
+    // the want marker at the start of the sentence: nothing to trim
+    const whole = dumpResult('I want a page where the captain posts the cost.');
+    assert.deepEqual(extractListItems(whole.sections['Goal']), ['I want a page where the captain posts the cost.']);
+
+    // an un-stripped lead under 10 characters keeps the full Goal text
+    const short = dumpResult('I want it.');
+    assert.equal(short.meta.distilled, 'I want it.');
+  });
+
+  test('leading connectives are stripped and capitalised; "Maybe " only from Goal', () => {
+    const oos = dumpResult('I want a local page. But login with GitHub is not needed.');
+    assert.ok(extractListItems(oos.sections['Out of scope']).includes('Login with GitHub is not needed'));
+
+    const goal = dumpResult('And maybe it pulls GitHub stars.');
+    assert.deepEqual(extractListItems(goal.sections['Goal']), ['It pulls GitHub stars.']);
+
+    // "Maybe" in an Out of scope bullet stays (it is the deferral word there)
+    const oosMaybe = dumpResult('I want a local page. Maybe it could email weekly.');
+    assert.ok(extractListItems(oosMaybe.sections['Out of scope']).includes('Maybe it could email weekly'));
+  });
+
+  test('a rabbit-hole sentence is quarantined into ## Out of scope', () => {
+    const { sections } = dumpResult('I want a page that shows my open PRs. It also handles OAuth login for the whole team.');
+    assert.deepEqual(extractListItems(sections['Goal']), ['I want a page that shows my open PRs.']);
+    assert.ok(
+      extractListItems(sections['Out of scope']).includes('It also handles OAuth login for the whole team'),
+      JSON.stringify(extractListItems(sections['Out of scope']))
+    );
+
+    // deferred AND a rabbit hole: one bullet, not two
+    const both = dumpResult('I want a local page. Maybe it supports Stripe payments eventually.');
+    const stripeBullets = extractListItems(both.sections['Out of scope']).filter((i) => /Stripe/.test(i));
+    assert.deepEqual(stripeBullets, ['Maybe it supports Stripe payments eventually']);
+  });
+
+  test('template guess: the earliest keyword mention in the text wins', () => {
+    const web = dumpResult('I want a web dashboard for my repos. I also live in the terminal.');
+    assert.equal(web.meta.template, 'web', 'web beats the later terminal mention');
+
+    const cli = dumpResult('I live in the terminal, so I want a CLI that also renders a web dashboard.');
+    assert.equal(cli.meta.template, 'cli', 'terminal beats the later dashboard mention');
+    assert.match(cli.stdout, /- ASSUMPTION: template "cli" guessed from "terminal"/);
+
+    assert.equal(dumpResult('It is a cron job that emails me.').meta.template, 'worker');
+    assert.equal(dumpResult('It exposes one JSON endpoint.').meta.template, 'api');
+    assert.equal(dumpResult('It ships as an npm package.').meta.template, 'library');
+
+    const none = dumpResult('I want a thing that tallies numbers.');
+    assert.equal(none.meta.template, 'none', 'no keyword: fall back to none');
+    assert.ok(!none.stdout.includes('guessed from'), 'no ASSUMPTION line without a guess');
+  });
+
+  test('everyday words no longer guess a template; phrases do', () => {
+    // bare "page", "rest", "extension" and "module" stay quiet
+    assert.equal(dumpResult('I want a page that lists my repos.').meta.template, 'none', 'bare "page" is not web');
+    assert.equal(dumpResult('It shows the rest of the backlog.').meta.template, 'none', 'bare "rest" is not api');
+    assert.equal(dumpResult('It tallies lines of code per file extension.').meta.template, 'none', 'bare "extension" is not web');
+    assert.equal(dumpResult('It loads one module per file.').meta.template, 'none', 'bare "module" is not library');
+
+    // the phrase forms still fire
+    assert.equal(dumpResult('It is a landing page for the cafe.').meta.template, 'web');
+    assert.equal(dumpResult('It is a web page for the cafe.').meta.template, 'web');
+    assert.equal(dumpResult('It is a browser extension that blocks ads.').meta.template, 'web');
+    assert.equal(dumpResult('It is a chrome extension that blocks ads.').meta.template, 'web');
+    assert.equal(dumpResult('It calls a rest api.').meta.template, 'api');
+    assert.equal(dumpResult('It ships as a python package.').meta.template, 'library');
+    assert.equal(dumpResult('It is a node module.').meta.template, 'library');
+  });
+
+  test('--template overrides the guess and adds no ASSUMPTION line', () => {
+    const res = dumpResult('I want a web dashboard for my repos.', ['--template', 'cli']);
+    assert.equal(res.meta.template, 'cli');
+    assert.ok(!res.stdout.includes('guessed from'), 'an explicit template is never reported as a guess');
+    assert.match(res.stdout, /## Core flows/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ## Source: the transcript a dump preserves. Every consumer reads only its
+// own headings, so the quoted text never counts as Notes and never reaches
+// the rabbit-hole, trust or smell matchers.
+// ---------------------------------------------------------------------------
+
+const SOURCE_BRIEF = `---
+schema: b2i-brief@1
+template: web
+distilled: Page that lists my repos
+---
+# Repo Page
+
+## Goal
+- Show my repositories on one page
+
+## Core flows
+1. Open the page and see the repo list
+
+## Out of scope
+- User accounts
+- Custom themes
+
+## Risks & assumptions
+- RISK: sample data only
+
+## Notes
+- Static JSON data file
+
+## Alternatives
+- GitHub profile page: lists repos. Differs by: adds npm download counts
+- star-history: charts stars over time. Differs by: adds alive or dead status
+
+## Source
+> It would be nice if it also accepted Stripe payments and deployed to production on every push. Maybe multi-tenant billing someday. Login with GitHub would be nice but not needed.
+`;
+
+describe('20. ## Source is inert', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('check and score ignore ## Source: no rabbit hole, no trust trigger, no warnings', () => {
+    // "payments", "deploy", "multi-tenant" and "Login with GitHub" live ONLY
+    // inside ## Source; none of them may fire.
+    const valid = validateBrief(SOURCE_BRIEF);
+    assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+    assert.deepEqual(valid.warnings, [], JSON.stringify(valid.warnings));
+    assert.deepEqual(valid.judgment.trustTriggers, []);
+
+    const score = scoreBrief(SOURCE_BRIEF);
+    assert.deepEqual(score.categories.rabbitHoles.detected, []);
+    assert.deepEqual(score.categories.rabbitHoles.acknowledged, []);
+    assert.deepEqual(score.judgment.trustTriggers, []);
+    assert.equal(score.score, 100);
+  });
+
+  test('export ignores ## Source in every format', () => {
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const out = exportBrief(SOURCE_BRIEF, { format });
+      assert.ok(!out.includes('Stripe'), `${format} must not carry ## Source text`);
+      assert.ok(!out.includes('someday'), `${format} must not carry ## Source text`);
+      assert.ok(!out.includes('## Source'), `${format} has no ## Source section`);
+    }
+  });
+
+  test('handoff --target raw never copies ## Source into PROTOTYPE.md', () => {
+    const brief = join(TMP_DIR, 'source-brief.md');
+    writeFileSync(brief, SOURCE_BRIEF);
+    const res = runB2i(['handoff', join(TMP_DIR, 'source-proj'), '--target', 'raw', '--brief', brief, '--dry-run']);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(!res.stdout.includes('Stripe'), 'the PROTOTYPE preview must not contain ## Source text');
+    assert.ok(!res.stdout.includes('## Source'), 'PROTOTYPE.md has no ## Source section');
+    assert.ok(existsSync(brief), 'a dry run never moves the brief');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Acknowledged rabbit holes: a RISK:/ASSUMPTION: line naming the same pattern
+// costs 5 points instead of 15, so a false alarm can be answered rather than
+// built around.
+// ---------------------------------------------------------------------------
+
+const ratingsDashboard = (risks) => `---
+schema: b2i-brief@1
+template: web
+distilled: Dashboard of App Store ratings for my iOS apps and gh token expiry
+---
+# Ratings Radar
+
+## Goal
+- Show App Store ratings for my iOS apps and whether the gh CLI authentication token is expired
+
+## Core flows
+1. List my iOS apps with their App Store ratings
+2. Show whether the gh CLI authentication token is expired
+
+## Out of scope
+- Desktop apps
+- Custom themes
+
+## Risks & assumptions
+${risks}
+`;
+
+describe('21. Score: acknowledged rabbit holes', () => {
+  test('unacknowledged hits keep costing 15 each and advertise the RISK: escape', () => {
+    const res = scoreBrief(ratingsDashboard('- RISK: sample data only'));
+    assert.deepEqual(res.categories.rabbitHoles.detected.map((d) => d.label), ['OAuth/SSO', 'Native app']);
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, []);
+    assert.equal(res.breakdown.rabbitHoles, 10, '40 - 2 x 15');
+    for (const label of ['OAuth/SSO', 'Native app']) {
+      assert.ok(
+        res.tips.some((t) => t.startsWith(`⚠️ Detected ${label}:`) && t.endsWith('; or name it in a RISK: line if it is a false alarm (-5)')),
+        JSON.stringify(res.tips)
+      );
+    }
+    assert.ok(!res.tips.some((t) => t.startsWith('◑ Acknowledged')));
+  });
+
+  test('a RISK:/ASSUMPTION: line naming the hit acknowledges it: -5, not -15', () => {
+    const res = scoreBrief(ratingsDashboard([
+      '- RISK: the "iOS apps" hit is a false alarm — a web dashboard about my iOS apps is not a native app',
+      '- ASSUMPTION: the gh CLI authentication token hit is a false alarm — the prototype only reads the expiry',
+    ].join('\n')));
+    // detected keeps ALL hits (acknowledged included) for existing consumers
+    assert.deepEqual(res.categories.rabbitHoles.detected.map((d) => d.label), ['OAuth/SSO', 'Native app']);
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, ['OAuth/SSO', 'Native app']);
+    assert.equal(res.breakdown.rabbitHoles, 30, '40 - 2 x 5');
+    assert.equal(res.score, 90);
+    assert.ok(res.tips.includes('◑ Acknowledged OAuth/SSO: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(res.tips.includes('◑ Acknowledged Native app: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(!res.tips.some((t) => t.startsWith('⚠️ Detected')), 'acknowledged hits are not re-reported as detected');
+  });
+
+  test('one acknowledged and one unacknowledged hit: 5 + 15', () => {
+    const res = scoreBrief(ratingsDashboard('- RISK: the "iOS apps" hit is a false alarm — a web dashboard about my iOS apps is not a native app'));
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, ['Native app']);
+    assert.equal(res.breakdown.rabbitHoles, 20, '40 - 5 - 15');
+    assert.ok(res.tips.includes('◑ Acknowledged Native app: named in Risks (-5 pts)'), JSON.stringify(res.tips));
+    assert.ok(res.tips.some((t) => t.startsWith('⚠️ Detected OAuth/SSO:')), JSON.stringify(res.tips));
+  });
+
+  test('a TRUST: line does not acknowledge a rabbit hole', () => {
+    const res = scoreBrief(ratingsDashboard('- TRUST: the gh CLI token stays on the local machine'));
+    assert.deepEqual(res.categories.rabbitHoles.acknowledged, []);
+    assert.equal(res.breakdown.rabbitHoles, 10, 'only RISK:/ASSUMPTION: lines acknowledge');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ## Demo and ## First test: the brief answers "how do I know the prototype
+// worked" and "what would make me drop the idea". Both optional; neither is
+// required, neither moves the score, and TODO placeholders in them are never
+// content (same rule as Alternatives/Invariants).
+// ---------------------------------------------------------------------------
+
+const repoRank = (sections = '') => `---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos by weekly npm downloads
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly npm downloads in one table
+
+## Core flows
+1. Fetch weekly downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+- Publishing anything to npm
+
+${sections}## Risks & assumptions
+- ASSUMPTION: the npm registry API needs no auth for weekly download counts
+`;
+
+const DEMO_SECTIONS = `## Demo
+- Done when: I open the page and see all 8 repos sorted by weekly downloads
+
+## First test
+- Test: check the npm API returns weekly downloads for all 8 packages
+- Kill if: fewer than 3 of my repos have any downloads
+
+`;
+
+const TODO_SECTIONS = `## Demo
+- TODO: Done when: <what you can see or run when the prototype works>
+
+## First test
+- TODO: Test: <cheapest check of the riskiest assumption>. Kill if: <result that ends the idea>
+
+`;
+
+describe('22. ## Demo and ## First test: check, score, judgment', () => {
+  test('neither section is required: a brief without them passes 7/7', () => {
+    const res = validateBrief(repoRank());
+    assert.equal(res.ok, true);
+    assert.equal(res.passed, 7);
+    assert.equal(res.total, 7, 'still 7 checks, no new one');
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+  });
+
+  test('TODO bullets are placeholders: never errors, no warnings, judgment missing', () => {
+    const res = validateBrief(repoRank(TODO_SECTIONS));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('demo:') || w.startsWith('first test:')),
+      JSON.stringify(res.warnings)
+    );
+  });
+
+  test('filled sections report judgment ok, with no warning at 2 bullets', () => {
+    const res = validateBrief(repoRank(DEMO_SECTIONS));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.judgment.demo, 'ok');
+    assert.equal(res.judgment.firstTest, 'ok');
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('demo:') || w.startsWith('first test:')),
+      JSON.stringify(res.warnings)
+    );
+  });
+
+  test('more than 2 filled bullets warns, once per section', () => {
+    const res = validateBrief(repoRank('## Demo\n- Done when: a\n- Done when: b\n- Done when: c\n\n## First test\n- Test: t1\n- Test: t2\n- Test: t3\n\n'));
+    assert.equal(res.ok, true, 'a long section is a warning, never a failure');
+    assert.ok(res.warnings.includes('demo: 3 bullets, keep it to 1-2'), JSON.stringify(res.warnings));
+    assert.ok(res.warnings.includes('first test: 3 bullets, keep it to 1-2'), JSON.stringify(res.warnings));
+  });
+
+  test('the score number never moves; a missing Demo earns exactly one tip', () => {
+    const bare = scoreBrief(repoRank());
+    const full = scoreBrief(repoRank(DEMO_SECTIONS));
+    assert.equal(full.score, bare.score, 'the sections do not change the number');
+    assert.equal(full.score, 100);
+    assert.ok(
+      bare.tips.some((t) => t === '💡 Add ## Demo: one observable "done when" line, so you know when the prototype works.'),
+      JSON.stringify(bare.tips)
+    );
+    assert.ok(!full.tips.some((t) => t.startsWith('💡 Add ## Demo')), JSON.stringify(full.tips));
+    // judgment keys ride along on the score object, filled or missing
+    assert.equal(full.judgment.demo, 'ok');
+    assert.equal(full.judgment.firstTest, 'ok');
+    assert.equal(bare.judgment.demo, 'missing');
+    assert.equal(bare.judgment.firstTest, 'missing');
+  });
+
+  test('the judgment keys survive on a failing brief too', () => {
+    const res = scoreBrief(draftWith({ flows: '1. TODO: Smallest demoable flow' }));
+    assert.equal(res.ok, false);
+    assert.equal(res.judgment.demo, 'missing');
+    assert.equal(res.judgment.firstTest, 'missing');
+  });
+});
+
+describe('22b. ## Demo and ## First test: every export format', () => {
+  test('prompt: Definition of Done right after the flows, then First Test', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prompt' });
+    assert.match(out, /## Definition of Done\n- Done when: I open the page and see all 8 repos sorted by weekly downloads/);
+    assert.match(out, /## First Test \(run before building more\)\n- Test: check the npm API returns weekly downloads for all 8 packages\n- Kill if: fewer than 3 of my repos have any downloads/);
+    const flowsIdx = out.indexOf('## Core User Flows / Implementation Scope');
+    const dodIdx = out.indexOf('## Definition of Done');
+    const ftIdx = out.indexOf('## First Test (run before building more)');
+    const ngIdx = out.indexOf('## Strict Non-Goals');
+    assert.ok(flowsIdx < dodIdx && dodIdx < ftIdx && ftIdx < ngIdx, 'Demo/First test sit between flows and non-goals');
+  });
+
+  test('issues: Demo bullets first in Acceptance Criteria, first test in Phase 1', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'issues' });
+    assert.match(out, /- \[ \] Run first test: Test: check the npm API returns weekly downloads for all 8 packages Kill if: fewer than 3 of my repos have any downloads/);
+    const phase1 = out.split('### Phase 2')[0];
+    assert.match(phase1, /- \[ \] Run first test: /, 'the first test line belongs to Phase 1');
+    assert.match(out, /## Acceptance Criteria\n- \[ \] \*\*Demo\*\*: Done when: I open the page/);
+    assert.ok(out.indexOf('- [ ] **Demo**:') < out.indexOf('- [ ] **Goal Met**:'), 'Demo criteria come first');
+    assert.ok(out.indexOf('- [ ] **Demo**:') < out.indexOf('- [ ] **Flow Verified**:'), 'Demo criteria come first');
+  });
+
+  test('prd: Demo (Definition of Done) and First Test & Kill Criteria sections', () => {
+    const out = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prd' });
+    assert.match(out, /### \d+\. Demo \(Definition of Done\)\n- Done when: I open the page/);
+    assert.match(out, /### \d+\. First Test & Kill Criteria\n- Test: check the npm API returns weekly downloads for all 8 packages\n- Kill if: fewer than 3 of my repos have any downloads/);
+  });
+
+  test('json: demo and firstTest arrays', () => {
+    const json = JSON.parse(exportBrief(repoRank(DEMO_SECTIONS), { format: 'json' }));
+    assert.deepEqual(json.demo, ['Done when: I open the page and see all 8 repos sorted by weekly downloads']);
+    assert.deepEqual(json.firstTest, [
+      'Test: check the npm API returns weekly downloads for all 8 packages',
+      'Kill if: fewer than 3 of my repos have any downloads',
+    ]);
+    for (const key of ['ok', 'name', 'goals', 'flows', 'outOfScope', 'risks', 'alternatives', 'invariants', 'trust', 'score']) {
+      assert.ok(key in json, `existing key "${key}" is kept`);
+    }
+  });
+
+  test('an unfilled (TODO-only) section is never exported, in any format', () => {
+    for (const format of ['prompt', 'issues', 'prd', 'json']) {
+      const out = exportBrief(repoRank(TODO_SECTIONS), { format });
+      assert.ok(!out.includes('## Definition of Done'), `${format} skips a TODO-only Demo`);
+      assert.ok(!out.includes('First Test'), `${format} skips a TODO-only First test`);
+      assert.ok(!out.includes('Done when: <'), `${format} carries no TODO text`);
+    }
+    assert.deepEqual(JSON.parse(exportBrief(repoRank(), { format: 'json' })).demo, []);
+    assert.deepEqual(JSON.parse(exportBrief(repoRank(), { format: 'json' })).firstTest, []);
+  });
+});
+
+describe('22c. ## Demo and ## First test: handoff and scaffolds', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('mergeSectionsIntoPrototype carries both; a TODO-only one is skipped', () => {
+    const skeleton = '# Prototype spec — Repo Rank\n\n## Goal\n-\n\n## Core flows\n1.\n\n## Out of scope\n-\n';
+    const merged = mergeSectionsIntoPrototype(skeleton, validateBrief(repoRank(DEMO_SECTIONS)));
+    assert.match(merged, /## Demo\n- Done when: I open the page/);
+    assert.match(merged, /## First test\n- Test: check the npm API/);
+
+    const todoMerged = mergeSectionsIntoPrototype(skeleton, validateBrief(repoRank(TODO_SECTIONS)));
+    assert.ok(!todoMerged.includes('## Demo'), 'a TODO-only Demo never reaches PROTOTYPE.md');
+    assert.ok(!todoMerged.includes('## First test'), 'a TODO-only First test never reaches PROTOTYPE.md');
+  });
+
+  test('handoff --target raw carries both into PROTOTYPE.md', () => {
+    const brief = join(TMP_DIR, 'repo-rank.md');
+    writeFileSync(brief, repoRank(DEMO_SECTIONS), 'utf8');
+    const res = runB2i(['handoff', join(TMP_DIR, 'repo-rank'), '--target', 'raw', '--brief', brief]);
+    assert.equal(res.code, 0, res.all);
+    const proto = readFileSync(join(TMP_DIR, 'repo-rank', 'PROTOTYPE.md'), 'utf8');
+    assert.match(proto, /## Demo\n- Done when: I open the page/);
+    assert.match(proto, /## First test\n- Test: check the npm API/);
+  });
+
+  test('init scaffolds both sections; only Goal/flows/Out of scope TODOs fail check', () => {
+    const target = join(TMP_DIR, 'init-demo.md');
+    const res = runB2i(['init', 'demo-app', '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    const md = readFileSync(target, 'utf8');
+    assert.match(md, /## Demo\n- TODO: Done when: <what you can see or run when the prototype works>/);
+    assert.match(md, /## First test\n- TODO: Test: <cheapest check of the riskiest assumption>\. Kill if: <result that ends the idea>/);
+
+    const valid = validateBrief(md);
+    assert.equal(valid.ok, false, 'init output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+    assert.ok(!valid.errors.some((e) => /^demo/.test(e) || /^first test/.test(e)), 'Demo/First test TODOs never fail');
+    assert.equal(valid.judgment.demo, 'missing');
+    assert.equal(valid.judgment.firstTest, 'missing');
+  });
+
+  test('dump scaffolds both sections and still fails check only on placeholders', () => {
+    const res = runB2i(['dump', '-'], {}, 'I want a tool that counts words in a file.');
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /## Demo\n- TODO: Done when: <what you can see or run when the prototype works>/);
+    assert.match(res.stdout, /## First test\n- TODO: Test: <cheapest check of the riskiest assumption>\. Kill if: <result that ends the idea>/);
+    const valid = validateBrief(res.stdout);
+    assert.equal(valid.ok, false, 'dump output is a TODO draft');
+    assert.ok(
+      valid.errors.length > 0 && valid.errors.every((e) => /TODO placeholder/.test(e)),
+      `only placeholder errors allowed (${valid.errors.join(', ')})`
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The ideas inbox: b2i list scans ./brief.md + ./ideas/*.md (or <dir>/*.md),
+// ranks ready before draft, then score, then name — and never crashes on a
+// stray non-brief or unreadable file.
+// ---------------------------------------------------------------------------
+
+describe('23. ideas inbox: b2i list', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('ranks ready briefs by score, then drafts; non-brief and unreadable .md files are skipped', () => {
+    // Two ready briefs with different scores (2 vs 1 solid Out of scope bullets).
+    const high = repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Alpha Rank');
+    const lower = repoRank(DEMO_SECTIONS)
+      .replace('# Repo Rank', '# Beta Rank')
+      .replace('- Publishing anything to npm\n', '');
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'alpha.md'), high, 'utf8');
+    writeFileSync(join(TMP_DIR, 'ideas', 'beta.md'), lower, 'utf8');
+    // One draft (init output) and one file that is not a brief at all.
+    runB2i(['init', 'my-draft', '--output', join(TMP_DIR, 'ideas', 'my-draft.md')], {}, null, TMP_DIR);
+    writeFileSync(join(TMP_DIR, 'ideas', 'not-a-brief.md'), '# Scratchpad\n\nJust notes, not a brief.\n', 'utf8');
+    // A directory whose name ends in .md is unreadable as a file: skipped.
+    mkdirSync(join(TMP_DIR, 'ideas', 'subdir.md'));
+
+    const scoreHigh = scoreBrief(high);
+    const scoreLower = scoreBrief(lower);
+    assert.ok(scoreHigh.score > scoreLower.score, 'the fixtures must differ in score');
+
+    const res = runB2i(['list'], {}, null, TMP_DIR);
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /b2i-brief@1/);
+    assert.match(res.stdout, /templates: web, api, cli, worker, library, none/);
+    const alphaIdx = res.stdout.indexOf('Alpha Rank —');
+    const betaIdx = res.stdout.indexOf('Beta Rank —');
+    const draftIdx = res.stdout.indexOf('my-draft —');
+    assert.ok(alphaIdx !== -1 && betaIdx !== -1 && draftIdx !== -1, res.stdout);
+    assert.ok(alphaIdx < betaIdx, 'higher score first');
+    assert.ok(betaIdx < draftIdx, 'ready before draft');
+    assert.match(res.stdout.slice(alphaIdx - 20, alphaIdx), /ready\s+100\/A/);
+    assert.match(res.stdout.slice(betaIdx - 20, betaIdx), /ready\s+85\/B/);
+    assert.match(res.stdout.slice(draftIdx - 20, draftIdx), /draft\s+-/);
+    assert.ok(!res.stdout.includes('not-a-brief.md'), 'non-brief .md files are not listed');
+    assert.ok(!res.stdout.includes('Scratchpad'));
+    assert.ok(!res.stdout.includes('subdir.md'), 'unreadable entries are skipped');
+
+    const json = JSON.parse(runB2i(['list', '--json'], {}, null, TMP_DIR).stdout);
+    assert.deepEqual(json.briefs.map((b) => b.name), ['Alpha Rank', 'Beta Rank', 'my-draft']);
+  });
+
+  test('list --json keeps the info keys and shapes each brief row', () => {
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'alpha.md'), repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Alpha Rank'), 'utf8');
+    runB2i(['init', 'my-draft', '--output', join(TMP_DIR, 'ideas', 'my-draft.md')], {}, null, TMP_DIR);
+
+    const parsed = JSON.parse(runB2i(['list', '--json'], {}, null, TMP_DIR).stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.tool, 'brainstorm2idea');
+    assert.equal(parsed.version, VERSION);
+    assert.equal(parsed.schema, SCHEMA_VERSION);
+    assert.deepEqual(parsed.templates, VALID_TEMPLATES);
+
+    const ready = parsed.briefs.find((b) => b.name === 'Alpha Rank');
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.score, 100);
+    assert.equal(ready.letterGrade, 'A');
+    assert.deepEqual(ready.errors, []);
+    assert.equal(ready.path, 'ideas/alpha.md');
+    assert.match(ready.distilled, /^CLI that ranks my repos/);
+
+    const draft = parsed.briefs.find((b) => b.name === 'my-draft');
+    assert.equal(draft.status, 'draft');
+    assert.equal(draft.score, null);
+    assert.equal(draft.letterGrade, null);
+    assert.ok(Array.isArray(draft.errors) && draft.errors.length > 0);
+    assert.ok(draft.errors.every((e) => /TODO placeholder/.test(e)));
+  });
+
+  test('with a dir, list scans only <dir>/*.md, not recursive', () => {
+    mkdirSync(join(TMP_DIR, 'other'));
+    mkdirSync(join(TMP_DIR, 'other', 'nested'));
+    writeFileSync(join(TMP_DIR, 'other', 'x.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    writeFileSync(join(TMP_DIR, 'other', 'nested', 'deep.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    writeFileSync(join(TMP_DIR, 'brief.md'), repoRank(DEMO_SECTIONS), 'utf8');
+
+    const res = runB2i(['list', 'other'], {}, null, TMP_DIR);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(res.stdout.includes('other/x.md'), res.stdout);
+    assert.ok(!res.stdout.includes('brief.md'), 'the cwd brief.md is not scanned when a dir is given');
+    assert.ok(!res.stdout.includes('deep.md'), 'not recursive');
+  });
+
+  test('with no dir, ./brief.md joins ./ideas/*.md', () => {
+    writeFileSync(join(TMP_DIR, 'brief.md'), repoRank(DEMO_SECTIONS), 'utf8');
+    mkdirSync(join(TMP_DIR, 'ideas'));
+    writeFileSync(join(TMP_DIR, 'ideas', 'beta.md'), repoRank(DEMO_SECTIONS).replace('# Repo Rank', '# Beta Rank'), 'utf8');
+
+    const res = runB2i(['list'], {}, null, TMP_DIR);
+    assert.ok(res.stdout.includes('brief.md'), res.stdout);
+    assert.ok(res.stdout.includes('ideas/beta.md'), res.stdout);
+  });
+
+  test('no briefs found prints one dim hint; --json emits an empty inbox', () => {
+    const empty = join(TMP_DIR, 'empty');
+    mkdirSync(empty);
+    const res = runB2i(['list'], {}, null, empty);
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /No briefs found\. Start one: b2i init <name> --output ideas\/<name>\.md/);
+    const json = JSON.parse(runB2i(['list', '--json'], {}, null, empty).stdout);
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.briefs, []);
+  });
+});
+
+describe('24. --output creates missing parent directories', () => {
+  beforeEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (existsSync(TMP_DIR)) rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
+  test('init --output ideas/x.md works in a fresh folder', () => {
+    const target = join(TMP_DIR, 'fresh', 'ideas', 'demo.md');
+    const res = runB2i(['init', 'demo', '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'init created the parent directory chain');
+  });
+
+  test('dump --output creates the parent directory', () => {
+    const target = join(TMP_DIR, 'dump-nested', 'ideas', 'draft.md');
+    const res = runB2i(['dump', '-', '--output', target], {}, 'I want a tool that counts words in a file.');
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'dump created the parent directory chain');
+  });
+
+  test('spark --seed --output creates the parent directory', () => {
+    const spark = SPARK_CATALOG[0];
+    const target = join(TMP_DIR, 'spark-nested', 'ideas', `${spark.id}.md`);
+    const res = runB2i(['spark', '--seed', spark.id, '--output', target]);
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'spark created the parent directory chain');
+  });
+
+  test('creating parents never weakens the no-clobber refusal', () => {
+    const target = join(TMP_DIR, 'clobber', 'ideas', 'demo.md');
+    assert.equal(runB2i(['init', 'demo', '--output', target]).code, 0);
+    const res = runB2i(['init', 'demo', '--output', target]);
+    assert.equal(res.code, 1);
+    assert.match(res.all, /brief already exists/);
+    const dumpRes = runB2i(['dump', '-', '--output', target], {}, 'I want a tool that counts words in a file.');
+    assert.equal(dumpRes.code, 1);
+    assert.match(dumpRes.all, /brief already exists/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Nested sub-bullets: in Goal, Core flows and Out of scope, only TOP-LEVEL
+// items are items. A deeper-indented bullet or numbered line is a sub-note of
+// the item above it — ignored by counting (caps, minimums, TODO gate, thin
+// checks, score) and never an error. The top level is the smallest
+// indentation among the section's list lines, so a list indented as a whole
+// still works.
+// ---------------------------------------------------------------------------
+
+describe('25. Nested sub-bullets are sub-notes, not items', () => {
+  test('pass-nested-subbullets.md: 3 goals and 2 flows, each with a sub-note, pass 7/7 and score', () => {
+    const content = readFileSync(join(FIXTURES_DIR, 'pass-nested-subbullets.md'), 'utf8');
+    const res = validateBrief(content);
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.passed, 7);
+    // Sub-notes are never errors or thin items; only the optional-section
+    // judgment notices (no ## Alternatives here) may warn.
+    assert.ok(
+      !res.warnings.some((w) => w.startsWith('thin:') || /^demo:|^first test:|^goal:|^flows:|^out-of-scope:/.test(w)),
+      JSON.stringify(res.warnings)
+    );
+
+    const sc = scoreBrief(content);
+    assert.equal(sc.ok, true);
+    assert.equal(sc.score, 100, JSON.stringify(sc));
+    assert.equal(sc.categories.alignment.thinItems, false, 'sub-notes are never thin items');
+  });
+
+  test('a whole-list-indented Goal still counts correctly', () => {
+    const three = validateBrief(draftWith({ goal: '  - One goal line\n  - Two goal line\n  - Three goal line' }));
+    assert.equal(three.ok, true, JSON.stringify(three.errors));
+
+    // Four top-level goals still fail, indented or not.
+    const four = validateBrief(draftWith({ goal: '  - One goal line\n  - Two goal line\n  - Three goal line\n  - Four goal line' }));
+    assert.equal(four.ok, false);
+    assert.ok(four.errors.some((e) => e.includes('goal: 4 bullets, max 3')), four.errors.join('; '));
+  });
+
+  test('sub-notes under Goal, flows and Out of scope never count toward the caps', () => {
+    const res = validateBrief(draftWith({
+      goal: '- Track watering dates for my plants\n  - one line per plant',
+      flows: '1. Tap the watered button\n   - resets the interval timer\n2. View the list of plants\n   - badges for overdue plants\n3. Add a plant\n   - name and interval in days',
+      oos: '- User accounts and auth\n  - of every kind\n- Cloud storage\n  - of every kind',
+    }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+
+    const sc = scoreBrief(draftWith({
+      goal: '- Track watering dates for my plants',
+      oos: '- User accounts and auth\n  - detail\n- Cloud storage\n  - detail\n- Native mobile apps\n- Push delivery',
+    }));
+    assert.equal(sc.categories.scope.outOfScopeBullets, 4, 'only top-level bullets are non-goals');
+  });
+
+  test('a deeper-indented numbered line under a Goal bullet is a sub-note too', () => {
+    const res = validateBrief(draftWith({ goal: '- Track watering dates\n  1. shown as a total\n- See the next due date' }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+  });
+
+  test('thin checks skip sub-notes: only top-level items are checked', () => {
+    const res = validateBrief(draftWith({
+      goal: '- Track watering dates for my plants\n  - x',
+      flows: '1. Tap the watered button\n   - y',
+      oos: '- User accounts and auth\n  - z',
+    }));
+    assert.equal(res.ok, true);
+    assert.ok(!res.warnings.some((w) => w.startsWith('thin:')), JSON.stringify(res.warnings));
+  });
+
+  test('a sub-note under a TODO item does not make that item filled', () => {
+    const md = repoRank('## Demo\n- TODO: Done when: <what you can see when the prototype works>\n  - I can see the sorted table\n\n');
+    const res = validateBrief(md);
+    assert.equal(res.judgment.demo, 'missing');
+    assert.ok(!res.warnings.some((w) => w.startsWith('demo:')), JSON.stringify(res.warnings));
+    // An unfilled section is never exported, sub-note included.
+    assert.ok(!exportBrief(md, { format: 'prompt' }).includes('I can see the sorted table'));
+    assert.deepEqual(JSON.parse(exportBrief(md, { format: 'json' })).demo, []);
+  });
+
+  test('a TODO sub-note under a real Goal item is not a placeholder error', () => {
+    const res = validateBrief(draftWith({ goal: '- Track watering dates\n  - TODO: refine wording later' }));
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// template: none is a non-software brief: --format prompt and --format issues
+// refuse it (one line, exit 1); the PRD omits Technical Architecture and keeps
+// gapless numbering; JSON is unchanged.
+// ---------------------------------------------------------------------------
+
+const RICH_NONE = `---
+schema: b2i-brief@1
+template: none
+distilled: Concept for a neighborhood book swap cafe with weekly events
+---
+# Book Swap Cafe
+
+## Goal
+- Define the membership and swap-token model for the cafe
+- Outline the weekly event schedule
+
+## Core flows
+1. Visitor swaps a book for a token
+2. Visitor browses shelves and takes a book home
+
+## Out of scope
+- Point-of-sale hardware and payment processing
+- A custom mobile app
+
+## Risks & assumptions
+- ASSUMPTION: a paper stamp card suffices for tokens
+- RISK: commercial lease terms in Berlin
+
+## Notes
+- Brief-only mode: no software to build
+
+## Alternatives
+- Book club: meets monthly. Differs by: no swapping, no cafe
+- Public library: lends books. Differs by: no tokens, no events
+
+## Demo
+- Done when: the swap-token rules fit one page
+
+## First test
+- Test: ask 10 neighbors if they would swap books monthly. Kill if: fewer than 3 say yes
+`;
+
+describe('26. template: none export routing', () => {
+  const REFUSAL = 'export: template none is a non-software brief; use --format prd or --format json';
+
+  test('prompt and issues refuse a non-software brief with one line', () => {
+    for (const format of ['prompt', 'issues']) {
+      assert.throws(() => exportBrief(RICH_NONE, { format }), new RegExp(REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      const res = runB2i(['export', join(FIXTURES_DIR, 'none-template.md'), '--format', format]);
+      assert.equal(res.code, 1, `--format ${format} exits 1`);
+      assert.equal(res.stderr.trim(), `Brainstorm2idea export — FAIL\n  ${REFUSAL}`);
+    }
+  });
+
+  test('--json refusal reports the same error key as other export failures', () => {
+    // --json before --format keeps the requested format and the JSON error path.
+    const res = runB2i(['export', join(FIXTURES_DIR, 'none-template.md'), '--json', '--format', 'prompt']);
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error, REFUSAL);
+  });
+
+  test('prd omits Technical Architecture and renumbers without a gap', () => {
+    const out = exportBrief(RICH_NONE, { format: 'prd' });
+    assert.ok(!out.includes('Technical Architecture'), 'a non-software brief has no architecture section');
+    assert.match(out, /### 1\. Executive Summary & Problem/);
+    assert.match(out, /### 2\. Goals & Success Metrics/);
+    assert.match(out, /### 3\. Non-Goals \(Strictly Out of Scope\)/);
+    assert.match(out, /### 4\. Functional Requirements & Flows/);
+    assert.match(out, /### 5\. Assumptions & Risks/);
+    assert.match(out, /### 6\. Implementation Notes/);
+    assert.match(out, /### 7\. Alternatives \(Prior Art\)/);
+    assert.match(out, /### 8\. Demo \(Definition of Done\)/);
+    assert.match(out, /### 9\. First Test & Kill Criteria/);
+    assert.doesNotMatch(out, /### 10\./, 'numbering has no gap');
+    // A software brief keeps the architecture section at 5 (regression guard).
+    const web = exportBrief(repoRank(DEMO_SECTIONS), { format: 'prd' });
+    assert.match(web, /### 5\. Technical Architecture \(CLI\)/);
+    assert.match(web, /### 6\. Assumptions & Risks/);
+  });
+
+  test('json is unchanged for a non-software brief', () => {
+    const json = JSON.parse(exportBrief(RICH_NONE, { format: 'json' }));
+    assert.equal(json.ok, true);
+    assert.equal(json.template, 'none');
+    assert.equal(json.goals.length, 2);
+    assert.equal(json.flows.length, 2);
+    assert.equal(json.outOfScope.length, 2);
+    for (const key of ['ok', 'name', 'goals', 'flows', 'outOfScope', 'risks', 'notes', 'alternatives', 'invariants', 'trust', 'demo', 'firstTest', 'score']) {
+      assert.ok(key in json, `existing key "${key}" is kept`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rabbit-hole phrase table for the modern traps: offline sync, real-time
+// collaboration, push notifications, maps/geo. Phrase-shaped and
+// word-bounded, so the everyday words stay quiet.
+// ---------------------------------------------------------------------------
+
+describe('27. Rabbit-hole phrase table: modern traps', () => {
+  const firing = (text) => [...new Set(RABBIT_HOLES.filter((rh) => rh.pattern.test(text)).map((rh) => rh.label))];
+
+  const FIRES = [
+    ['works offline-first with sync and conflict resolution', ['Offline sync']],
+    ['notes that sync across devices', ['Offline sync']],
+    ['two-way sync between phone and laptop', ['Offline sync']],
+    ['the shared document state is a CRDT', ['Offline sync']],
+    ['merging edits with operational transforms', ['Offline sync']],
+    ['a multi-user live collaborative editor', ['Real-time collaboration']],
+    ['real-time collaboration inside the team doc', ['Real-time collaboration']],
+    ['collaborative editing in one shared file', ['Real-time collaboration']],
+    ['live cursors for every participant', ['Real-time collaboration']],
+    ['multiplayer editing in the browser', ['Real-time collaboration']],
+    ['send push notifications when a task is due', ['Push notifications']],
+    ['a web push subscription prompt', ['Push notifications']],
+    ['APNs certificates expire yearly', ['Push notifications']],
+    ['FCM tokens for each device', ['Push notifications']],
+    ['geocoding the addresses into coordinates', ['Maps/geo']],
+    ['geofencing the delivery zone', ['Maps/geo']],
+    ['marker clustering at low zoom levels', ['Maps/geo']],
+    ['clustered markers on a city map', ['Maps/geo']],
+    ['serving map tiles from a CDN', ['Maps/geo']],
+    ['turn-by-turn navigation for cyclists', ['Maps/geo']],
+    ['a routing engine for bike paths', ['Maps/geo']],
+  ];
+
+  // Look-alikes built on the everyday words: bare "sync", "map",
+  // "notification(s)", "collaborate", "realtime" and "offline".
+  const QUIET = [
+    'sync my calendar with the config file',
+    'works offline as a CLI',
+    'an offline reading mode for the docs',
+    'map the data by category',
+    'a heatmap of the results',
+    'an email notification when the build breaks',
+    'a Slack notification for each release',
+    'the team likes to collaborate in the comments',
+    'a realtime latency dashboard',
+    'a real-time price chart',
+    'pushes the button for the user',
+    'route the requests to the right shard',
+    'edit the document alone',
+  ];
+
+  for (const [phrase, labels] of FIRES) {
+    test(`fires ${labels.join(' + ')}: "${phrase}"`, () => {
+      assert.deepEqual(firing(phrase), labels);
+    });
+  }
+
+  for (const phrase of QUIET) {
+    test(`stays quiet: "${phrase}"`, () => {
+      assert.deepEqual(firing(phrase), []);
+    });
+  }
+
+  test('a Goal bullet with offline-first and conflict resolution costs 15 and carries the tip', () => {
+    const sc = scoreBrief(draftWith({ goal: '- works offline-first with sync and conflict resolution' }));
+    assert.equal(sc.ok, true);
+    assert.deepEqual(sc.categories.rabbitHoles.detected.map((d) => d.label), ['Offline sync']);
+    assert.equal(sc.breakdown.rabbitHoles, 25, '40 - 15');
+    assert.ok(
+      sc.tips.some((t) => t.startsWith('⚠️ Detected Offline sync: single device with last-write-wins; no sync in v0 (-15 pts)')),
+      JSON.stringify(sc.tips)
+    );
+  });
+
+  test('an Out of scope bullet naming offline sync credits it as mitigated', () => {
+    const sc = scoreBrief(draftWith({
+      goal: '- Keep notes on one device with last-write-wins',
+      oos: '- Offline sync: no conflict resolution and no two-way sync in v0\n- Team features',
+    }));
+    assert.equal(sc.ok, true);
+    assert.equal(sc.breakdown.rabbitHoles, 40, 'a cut rabbit hole costs nothing');
+    assert.deepEqual(sc.categories.rabbitHoles.detected, []);
+    assert.deepEqual(sc.categories.rabbitHoles.mitigated, ['Offline sync']);
+    assert.ok(
+      sc.tips.some((t) => t === '✓ Mitigated Offline sync: explicitly marked in Out of scope'),
+      JSON.stringify(sc.tips)
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Grade words follow the letters: A (>=90) EXCELLENT, B (>=80) GOOD,
+// C and D (>=60) MODERATE, F (<60) HIGH RISK. Only the word changed; the
+// letter and the number are as before.
+// ---------------------------------------------------------------------------
+
+describe('28. Grade words agree with letters', () => {
+  test('75/100 reads Grade C - MODERATE, not GOOD', () => {
+    // one solid non-goal (15) + no rabbit holes (40) + no risks, lean notes (20)
+    const brief = `---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos in one table
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly downloads in one table
+
+## Core flows
+1. Fetch downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+`;
+    const sc = scoreBrief(brief);
+    assert.equal(sc.score, 75, JSON.stringify(sc.breakdown));
+    assert.equal(sc.letterGrade, 'C');
+    assert.equal(sc.grade, 'MODERATE');
+
+    const res = runB2i(['score', '-'], {}, brief);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /Doability 75\/100 \(Grade C - MODERATE\)/);
+  });
+
+  test('the word banding tracks the letters at every band', () => {
+    const cases = [
+      [repoRank(DEMO_SECTIONS), 100, 'A', 'EXCELLENT'],
+      [repoRank(DEMO_SECTIONS).replace('- Publishing anything to npm\n', ''), 85, 'B', 'GOOD'],
+      [`---
+schema: b2i-brief@1
+template: cli
+distilled: CLI that ranks my repos in one table
+---
+# Repo Rank
+
+## Goal
+- Rank my repos by weekly downloads in one table
+
+## Core flows
+1. Fetch downloads for each repo and print a sorted table
+
+## Out of scope
+- GitHub stars and other metrics
+`, 75, 'C', 'MODERATE'],
+      [`---
+schema: b2i-brief@1
+template: web
+distilled: Run tracker with a native app
+---
+# Run Tracker
+
+## Goal
+- Track my runs
+
+## Core flows
+1. Build the native iOS app
+
+## Out of scope
+- Web version
+
+## Risks & assumptions
+- RISK: battery drain on long runs
+
+## Notes
+- One
+- Two
+- Three
+- Four
+- Five
+- Six
+- Seven
+`, 65, 'D', 'MODERATE'],
+      [`---
+schema: b2i-brief@1
+template: web
+distilled: Store with thin items and a payment rabbit hole
+---
+# Store
+
+## Goal
+- things
+
+## Core flows
+1. Charge customers through Stripe checkout
+
+## Out of scope
+- a
+- b
+`, 35, 'F', 'HIGH RISK'],
+    ];
+    for (const [brief, score, letter, word] of cases) {
+      const sc = scoreBrief(brief);
+      assert.equal(sc.score, score, `expected ${score}, got ${sc.score} (${JSON.stringify(sc.breakdown)})`);
+      assert.equal(sc.letterGrade, letter);
+      assert.equal(sc.grade, word);
+    }
+  });
 });

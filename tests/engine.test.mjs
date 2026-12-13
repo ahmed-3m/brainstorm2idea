@@ -3484,3 +3484,132 @@ distilled: Store with thin items and a payment rabbit hole
     }
   });
 });
+
+describe('29. v0.6.0 release review fixes', () => {
+  const LIB_BRIEF = `---
+schema: b2i-brief@1
+template: library
+distilled: Parse key=value log lines into plain objects
+---
+# kvlog
+
+## Goal
+- Parse key=value log lines into plain objects
+
+## Public API
+1. parseLine(line) returns an object of keys and values
+2. parseFile(path) returns an array of parsed lines
+
+## Invariants
+- Never throws on malformed input lines
+
+## Out of scope
+- Streaming parsers over sockets
+- Schema validation of values
+
+## Risks & assumptions
+- ASSUMPTION: values contain no embedded newlines
+- TRUST: parses untrusted log text only, never evaluates it
+
+## Alternatives
+- logfmt: parses logfmt lines. Differs by: zero deps and tolerant of junk
+- A hand-rolled regex split: quick to write. Differs by: tested edge cases
+`;
+
+  beforeEach(() => {
+    rmSync(TMP_DIR, { recursive: true, force: true });
+    mkdirSync(TMP_DIR, { recursive: true });
+  });
+  afterEach(() => rmSync(TMP_DIR, { recursive: true, force: true }));
+
+  test('the default i2p spec tracks a major version, never @latest', async () => {
+    const { I2P_PACKAGE, resolveI2pInvocation } = await import('../skills/brainstorm2idea/scripts/brainstorm2idea.mjs');
+    assert.match(I2P_PACKAGE, /^@ahmed-3m\/idea2prototype@\d+$/);
+    const inv = resolveI2pInvocation(null);
+    if (inv) assert.ok(inv.cmdArgs.includes(I2P_PACKAGE), 'the default invocation uses I2P_PACKAGE');
+    const engine = readFileSync(resolve('skills/brainstorm2idea/scripts/brainstorm2idea.mjs'), 'utf8');
+    assert.ok(!engine.includes('idea2prototype@latest'), 'no @latest left in the engine');
+  });
+
+  test('handoff skips the i2p lookup for a brief it will refuse, and for template: none', () => {
+    const log = join(TMP_DIR, 'list.log');
+    const env = { MOCK_I2P_LIST_LOG: log };
+
+    const bad = join(TMP_DIR, 'bad.md');
+    writeFileSync(bad, '---\nschema: b2i-brief@1\ntemplate: cli\n---\n# bad\n');
+    const r1 = runB2i(['handoff', join(TMP_DIR, 'p1'), '--brief', bad, '--i2p', MOCK_I2P], env);
+    assert.equal(r1.code, 1);
+    assert.match(r1.all, /Handoff aborted/);
+
+    const none = join(TMP_DIR, 'none.md');
+    writeFileSync(none, LIB_BRIEF.replace('template: library', 'template: none'));
+    const r2 = runB2i(['handoff', join(TMP_DIR, 'p2'), '--brief', none, '--i2p', MOCK_I2P, '--dry-run'], env);
+    assert.equal(r2.code, 0, r2.all);
+    assert.ok(!existsSync(log), 'no `i2p list` call for either brief');
+
+    // a valid brief still introspects, and a template-only error still can
+    const ok = join(TMP_DIR, 'ok.md');
+    writeFileSync(ok, LIB_BRIEF);
+    assert.equal(runB2i(['handoff', join(TMP_DIR, 'p3'), '--brief', ok, '--i2p', MOCK_I2P, '--dry-run'], env).code, 0);
+    const newTpl = join(TMP_DIR, 'new-tpl.md');
+    writeFileSync(newTpl, LIB_BRIEF.replace('template: library', 'template: mobile'));
+    const r4 = runB2i(['handoff', join(TMP_DIR, 'p4'), '--brief', newTpl, '--i2p', MOCK_I2P, '--dry-run', '--json'],
+      { ...env, MOCK_I2P_TEMPLATES: 'web,api,cli,worker,library,mobile' });
+    assert.equal(r4.code, 0, r4.all);
+    assert.match(r4.stdout, /template accepted via live i2p introspection/);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 2, 'exactly the two lookups that can change the outcome');
+  });
+
+  test('the next-step line names AGENTS.md only when the scaffold wrote one', () => {
+    const run = (sub, env) => {
+      const brief = join(TMP_DIR, `${sub}.md`);
+      copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), brief);
+      const dir = join(TMP_DIR, sub);
+      const res = runB2i(['handoff', dir, '--brief', brief, '--i2p', MOCK_I2P], env);
+      assert.equal(res.code, 0, res.all);
+      return { res, dir };
+    };
+    const withAgents = run('with-agents', {});
+    assert.match(withAgents.res.stdout, /Read .*AGENTS\.md and start building Core Flow 1!/);
+
+    const without = run('no-agents', { MOCK_I2P_NO_AGENTS: '1' });
+    assert.ok(!existsSync(join(without.dir, 'AGENTS.md')));
+    assert.match(without.res.stdout, /Read .*PROTOTYPE\.md and start building Core Flow 1!/);
+    assert.doesNotMatch(without.res.stdout, /AGENTS\.md/);
+  });
+
+  test('raw dry-run reports the introspection reason without the old typo', () => {
+    const brief = join(TMP_DIR, 'raw.md');
+    writeFileSync(brief, LIB_BRIEF);
+    const res = runB2i(['handoff', join(TMP_DIR, 'raw'), '--brief', brief, '--target', 'raw', '--dry-run', '--json']);
+    assert.equal(res.code, 0, res.all);
+    assert.equal(JSON.parse(res.stdout).introspection.reason, 'not-applied');
+  });
+
+  test('export prompt carries Alternatives; prd carries Invariants and TRUST lines', () => {
+    const prompt = exportBrief(LIB_BRIEF, { format: 'prompt' });
+    assert.match(prompt, /## Existing Alternatives/);
+    assert.match(prompt, /- logfmt: parses logfmt lines\. Differs by: zero deps/);
+
+    const prd = exportBrief(LIB_BRIEF, { format: 'prd' });
+    assert.match(prd, /\*\*Invariants \(every flow must obey\)\*\*\n- Never throws on malformed input lines/);
+    assert.match(prd, /\*\*Security Requirements \(Trust Boundaries\)\*\*\n- 🔒 parses untrusted log text only/);
+    assert.match(prd, /- ⚠️ TRUST: parses untrusted log text only/, 'TRUST lines stay under risks too');
+  });
+
+  test('prd architecture is template-aware: no JSON/SQLite store for a library', () => {
+    const lib = exportBrief(LIB_BRIEF, { format: 'prd' });
+    assert.doesNotMatch(lib, /SQLite/);
+    assert.match(lib, /\*\*Data & State\*\*: No persistence: pure functions/);
+
+    const cli = exportBrief(LIB_BRIEF.replace('template: library', 'template: cli').replace('## Public API', '## Core flows'), { format: 'prd' });
+    assert.match(cli, /single local file \(JSON\/SQLite\)/);
+  });
+
+  test('dump guesses web from "just web" phrasings, not from a bare "web"', () => {
+    assert.equal(dumpResult('I want to track my plants. Just web for now.').meta.template, 'web');
+    assert.equal(dumpResult('A web-only tracker for my plants.').meta.template, 'web');
+    assert.equal(dumpResult('Put my reading list on the web.').meta.template, 'web');
+    assert.equal(dumpResult('I want a spider web counter.').meta.template, 'none', 'bare "web" guesses nothing');
+  });
+});

@@ -12,7 +12,7 @@ export { parseFrontmatter, parseSections, extractListItems, extractTopLevelListI
 export { SCHEMA_VERSION, VALID_TEMPLATES } from './constants.mjs';
 export { SPARK_CATEGORIES, SPARK_CATALOG, generateBriefFromSpark } from './sparks.mjs';
 
-export const VERSION = '0.5.1';
+export const VERSION = '0.6.0';
 
 // Every CLI command the router accepts. Kept in sync with the router switch
 // and asserted against SKILL.md / AGENTS.md by the consistency test suite.
@@ -1255,6 +1255,11 @@ export function mergeSectionsIntoPrototype(prototypeContent, briefResult) {
  * @param {string|null} i2pOverride
  * @returns {{ cmd: string, cmdArgs: string[] } | null}
  */
+// The default i2p handoff tracks idea2prototype's current major, not @latest:
+// 1.x minors (new templates included) arrive without a b2i release, while a
+// breaking 2.0 cannot silently break every handoff. Bump with a b2i release.
+export const I2P_PACKAGE = '@ahmed-3m/idea2prototype@1';
+
 export function resolveI2pInvocation(i2pOverride) {
   if (process.env.B2I_HANDOFF_CMD) {
     return null;
@@ -1268,10 +1273,10 @@ export function resolveI2pInvocation(i2pOverride) {
   if (process.platform === 'win32') {
     const npxCli = join(dirname(process.execPath), 'node_modules/npm/bin/npx-cli.js');
     if (existsSync(npxCli)) {
-      return { cmd: process.execPath, cmdArgs: [npxCli, '-y', '@ahmed-3m/idea2prototype@latest'] };
+      return { cmd: process.execPath, cmdArgs: [npxCli, '-y', I2P_PACKAGE] };
     }
   }
-  return { cmd: 'npx', cmdArgs: ['-y', '@ahmed-3m/idea2prototype@latest'] };
+  return { cmd: 'npx', cmdArgs: ['-y', I2P_PACKAGE] };
 }
 
 /**
@@ -1467,27 +1472,35 @@ export function cmdHandoff(args) {
     return 1;
   }
 
-  // Introspection (computed before pre-flight verdict is finalized, but after brief is loaded)
+  let briefResult = validateBrief(briefContent);
+  let liveTemplateAcceptedNote = null;
+
+  // Introspection may run npx (a cold or offline fetch can take up to the 45s
+  // timeout), so it only runs when its answer can change the outcome: a valid
+  // brief, or one whose only errors are template-enum errors (a template a newer
+  // i2p may know). A brief failing for any other reason, or template: none,
+  // never waits on the network.
+  const isTemplateEnumError = (e) => e.startsWith('template: invalid');
+  const onlyTemplateErrors = briefResult.errors.length > 0 && briefResult.errors.every(isTemplateEnumError);
   const pinnedI2pTemplates = VALID_TEMPLATES.filter((t) => t !== 'none');
   let introspection;
   let i2pInvocation = null;
   if (targetMode === 'raw') {
-    introspection = { source: 'pinned', reason: 'not-appplied', templates: pinnedI2pTemplates };
+    introspection = { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates };
   } else {
     i2pInvocation = resolveI2pInvocation(i2pOverride);
-    introspection = introspectI2pTemplates(i2pInvocation);
+    const needsIntrospection = briefResult.meta.template !== 'none' && (briefResult.ok || onlyTemplateErrors);
+    introspection = needsIntrospection
+      ? introspectI2pTemplates(i2pInvocation)
+      : { source: 'pinned', reason: 'skipped', templates: pinnedI2pTemplates };
   }
-
-  let briefResult = validateBrief(briefContent);
-  let liveTemplateAcceptedNote = null;
 
   // Two-step template validation:
   // If pinned validation failed, but every error is a template-enum error,
   // introspection is live, and the brief's template is in the live set:
   // re-validate with live templates.
   if (!briefResult.ok && targetMode === 'i2p' && introspection.source === 'live') {
-    const isTemplateEnumError = (e) => e.startsWith('template: invalid');
-    if (briefResult.errors.length > 0 && briefResult.errors.every(isTemplateEnumError)) {
+    if (onlyTemplateErrors) {
       if (introspection.templates.includes(briefResult.meta.template)) {
         const liveAllowed = Array.from(new Set([...introspection.templates, 'none']));
         const liveRecheck = validateBrief(briefContent, { templates: liveAllowed });
@@ -1574,12 +1587,12 @@ export function cmdHandoff(args) {
           target: 'raw',
           dir,
           prototypePreview: content,
-          introspection: { source: 'pinned', reason: 'not-appplied', templates: pinnedI2pTemplates },
+          introspection: { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates },
         }, null, 2));
       } else {
         console.log('Brainstorm2idea handoff — DRY RUN (raw target)');
         console.log(`  target dir: ${dir}`);
-        console.log(`  templates: pinned fallback (not-appplied)`);
+        console.log(`  templates: pinned fallback (not-applied)`);
         console.log('\nPreview of PROTOTYPE.md:\n' + '-'.repeat(40) + '\n' + content + '-'.repeat(40));
       }
       return 0;
@@ -1697,7 +1710,7 @@ export function cmdHandoff(args) {
     // Check for offline/network failure
     const isOffline = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ERR_INTERNET_DISCONNECTED|FetchError/i.test(stderr) || spawnRes.error?.code === 'ENOENT';
     if (isOffline) {
-      const retryCmd = `npx @ahmed-3m/idea2prototype@latest new ${dir} --template ${template} --name "${i2pName}" --idea "${i2pIdea}"`;
+      const retryCmd = `npx ${I2P_PACKAGE} new ${dir} --template ${template} --name "${i2pName}" --idea "${i2pIdea}"`;
       if (isJson) {
         console.log(JSON.stringify({ ok: false, status: 'degraded_offline', retryCommand: retryCmd, error: stderr }, null, 2));
       } else {
@@ -1761,7 +1774,10 @@ export function cmdHandoff(args) {
     console.log(`\nNext steps:`);
     console.log(`  cd ${dir}`);
     console.log(`  npm run check`);
-    console.log(`  Read ${dir}/AGENTS.md and start building Core Flow 1!`);
+    // Only some i2p templates ship an AGENTS.md (cli on i2p 1.3.0 does not);
+    // never point at a file the scaffold did not write.
+    const guide = existsSync(resolve(process.cwd(), dir, 'AGENTS.md')) ? 'AGENTS.md' : 'PROTOTYPE.md';
+    console.log(`  Read ${dir}/${guide} and start building Core Flow 1!`);
   }
 
   return 0;
@@ -1870,6 +1886,10 @@ export function exportBrief(content, options = {}) {
     }
     out += `## Strict Non-Goals (Out of Scope — DO NOT IMPLEMENT)\n`;
     out += outOfScope.map((o) => `- ❌ ${o}`).join('\n') + '\n';
+    if (alternatives.length > 0) {
+      out += `\n## Existing Alternatives (keep the stated difference; do not rebuild these)\n`;
+      out += alternatives.map((a) => `- ${a}`).join('\n') + '\n';
+    }
     if (invariants.length > 0) {
       out += `\n## Hard Constraints (Invariants — every flow must obey)\n`;
       out += invariants.map((v) => `- ${v}`).join('\n') + '\n';
@@ -1943,13 +1963,26 @@ export function exportBrief(content, options = {}) {
     out += outOfScope.map((o) => `- ⛔ **Non-Goal**: ${o}`).join('\n') + '\n\n';
     out += `### 4. Functional Requirements & Flows\n`;
     out += flows.map((f, i) => `${i + 1}. **Flow ${i + 1}**: ${f}`).join('\n') + '\n\n';
+    // Invariants and TRUST: lines constrain every flow, so they sit with the
+    // requirements (TRUST: lines also stay in Assumptions & Risks, as in json).
+    if (invariants.length > 0) {
+      out += `**Invariants (every flow must obey)**\n`;
+      out += invariants.map((v) => `- ${v}`).join('\n') + '\n\n';
+    }
+    if (trust.length > 0) {
+      out += `**Security Requirements (Trust Boundaries)**\n`;
+      out += trust.map((t) => `- 🔒 ${t}`).join('\n') + '\n\n';
+    }
     // template: none has no software stack to describe, so the PRD skips the
     // Technical Architecture section; the numbering continues without a gap.
     let next = 5;
     if (template.toLowerCase() !== 'none') {
+      const dataState = template.toLowerCase() === 'library'
+        ? 'No persistence: pure functions over caller-supplied input; file or network I/O stays at the edges, if any.'
+        : 'Keep in-memory or single local file (JSON/SQLite). No external database clusters or cloud infrastructure for prototype.';
       out += `### 5. Technical Architecture (${template.toUpperCase()})\n`;
       out += `- **Template Archetype**: \`${template}\`\n`;
-      out += `- **Data & State**: Keep in-memory or single local file (JSON/SQLite). No external database clusters or cloud infrastructure for prototype.\n`;
+      out += `- **Data & State**: ${dataState}\n`;
       out += `- **Dependencies**: Keep runtime dependencies minimal or zero.\n\n`;
       next = 6;
     }
@@ -2053,7 +2086,7 @@ const HEDGED_FEATURE = /\bmaybe\s+(?:it|this|that)\s+(?:\w+\s+){0,2}\w+s\b/i;
 // phrases: "rest api", "web page", "npm package", "node module", "browser
 // extension". "one page that" counts as web.
 const TEMPLATE_GUESS_KEYWORDS = [
-  { template: 'web', keywords: ['dashboard', 'web app', 'website', 'web page', 'landing page', 'browser', 'frontend', 'browser extension', 'chrome extension', 'one page that'] },
+  { template: 'web', keywords: ['dashboard', 'web app', 'website', 'web page', 'landing page', 'browser', 'frontend', 'browser extension', 'chrome extension', 'one page that', 'just web', 'web only', 'web-only', 'web version', 'on the web', 'for the web'] },
   { template: 'cli', keywords: ['cli', 'command line', 'command-line', 'terminal'] },
   { template: 'api', keywords: ['api', 'endpoint', 'rest api', 'http server'] },
   { template: 'worker', keywords: ['bot', 'cron', 'scheduled', 'daily job', 'background job', 'worker', 'watcher'] },

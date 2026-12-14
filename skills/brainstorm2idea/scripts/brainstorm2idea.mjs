@@ -1,18 +1,18 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, statSync, readdirSync } from 'node:fs';
-import { resolve, join, basename, dirname } from 'node:path';
+import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, statSync, readdirSync, linkSync } from 'node:fs';
+import { resolve, join, basename, dirname, relative, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, parseSections, extractListItems, quoteFrontmatterValue, sanitizeInlineText } from './parser.mjs';
+import { parseFrontmatter, parseSections, extractListItems, extractTopLevelListItems, quoteFrontmatterValue, sanitizeInlineText } from './parser.mjs';
 import { SCHEMA_VERSION, VALID_TEMPLATES } from './constants.mjs';
 import { SPARK_CATEGORIES, SPARK_CATALOG, generateBriefFromSpark } from './sparks.mjs';
 
 // Re-export for backward compatibility (tests and external consumers import from engine)
-export { parseFrontmatter, parseSections, extractListItems, quoteFrontmatterValue, sanitizeInlineText };
+export { parseFrontmatter, parseSections, extractListItems, extractTopLevelListItems, quoteFrontmatterValue, sanitizeInlineText };
 export { SCHEMA_VERSION, VALID_TEMPLATES } from './constants.mjs';
 export { SPARK_CATEGORIES, SPARK_CATALOG, generateBriefFromSpark } from './sparks.mjs';
 
-export const VERSION = '0.5.1';
+export const VERSION = '0.6.0';
 
 // Every CLI command the router accepts. Kept in sync with the router switch
 // and asserted against SKILL.md / AGENTS.md by the consistency test suite.
@@ -21,12 +21,12 @@ export const CLI_COMMANDS = ['check', 'score', 'spark', 'init', 'dump', 'export'
 export const HELP = {
   check: `Usage: b2i check [brief|-] [--fix] [--json]\n\nRun 7 hard lint checks on brief.md or stdin (compact verdict, max 3 failure notes).`,
   score: `Usage: b2i score [brief|-] [--json]\n\nCompute 0–100 Doability & Rabbit-Hole score with per-category breakdown.`,
-  spark: `Usage: b2i spark [category] [--seed <id>] [--output <path>] [--force] [--json]\n\nBrowse 40 curated prototype archetypes or seed a complete brief.md.`,
-  init: `Usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]\n\nScaffold a starter brief.md with TODO sections.`,
-  dump: `Usage: b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]\n\nDe-noise a raw transcript or dump into a draft brief skeleton.`,
+  spark: `Usage: b2i spark [category] [--seed <id>] [--output <path>] [--force] [--json]\n\nBrowse 40 curated prototype archetypes or seed a complete brief.md (--output creates missing parent directories).`,
+  init: `Usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]\n\nScaffold a starter brief.md with TODO sections (--output creates missing parent directories; an existing brief is never overwritten unless --force).`,
+  dump: `Usage: b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]\n\nDe-noise a raw transcript or dump into a draft brief skeleton (--output creates missing parent directories).`,
   export: `Usage: b2i export [brief|-] [--format prompt|issues|prd|json] [--output <path>] [--json]\n\nExport approved brief to kickoff prompt, GitHub issues, PRD, or JSON.`,
   handoff: `Usage: b2i handoff <dir> [--target i2p|raw] [--brief <path>] [--i2p <path>] [--dry-run] [--json]\n\nPre-flight check and scaffold project into idea2prototype or raw PROTOTYPE.md.`,
-  list: `Usage: b2i list [--json]\n\nPrint schema version (b2i-brief@1) and supported templates.`,
+  list: `Usage: b2i list [dir] [--json]\n\nPrint schema version (b2i-brief@1) and supported templates, then list briefs found in ./brief.md and ./ideas/*.md (or <dir>/*.md, not recursive): status (ready/draft), score, name, distilled, path — sorted ready first, then score, then name.`,
 };
 
 // ANSI terminal colors (strictly disabled in non-TTY or when NO_COLOR is set)
@@ -54,6 +54,13 @@ export const RABBIT_HOLES = [
   { pattern: /\b(multi.?tenant|multitenant|cross.?tenant|per.?tenant)\b/i, label: 'Multi-tenancy', fix: 'single-tenant prototype with hard-coded org context' },
   { pattern: /\b(native app|mobile app|ios|android)\b/i, label: 'Native app', fix: 'web or CLI prototype first; mobile is v1' },
   { pattern: /\b(real.?time (video|audio)|live stream|video call|video chat)\b/i, label: 'Real-time media', fix: 'mock media with static fixtures or text-only fallback' },
+  // Modern traps, still phrase-shaped so everyday words stay quiet: bare
+  // "sync", "map", "notification(s)", "collaborate", "realtime" and "offline"
+  // ("sync my calendar", "map the data", "an email notification") never fire.
+  { pattern: /\b(offline-first|conflict resolution|(?:two|2)[ -]way syncs?|sync(?:s|ed|ing)? across devices|CRDTs?|operational transforms?|operational transformations?)\b/i, label: 'Offline sync', fix: 'single device with last-write-wins; no sync in v0' },
+  { pattern: /\b(real[- ]?time collaborations?|real[- ]?time collaborative|collaborative editing|collaborative editors?|co-editing|live cursors?|multiplayer editing)\b/i, label: 'Real-time collaboration', fix: 'one editor at a time; refresh to see others\' changes' },
+  { pattern: /\b(push notifications?|web push|APNs|FCM)\b/i, label: 'Push notifications', fix: 'show an in-app badge or a log line instead' },
+  { pattern: /\b(geocod(?:e|es|ed|ing)|geofenc(?:e|es|ed|ing)|marker clustering|clustered markers|map tiles|turn[- ]by[- ]turn|routing engines?)\b/i, label: 'Maps/geo', fix: 'a list sorted by distance, or a static map image' },
 ];
 
 // Scope that crosses a trust boundary: something acts with a credential on
@@ -121,6 +128,39 @@ const mocksTheCut = (bullet, activeScope) => {
   return words.some((w) => new RegExp(`\\b${w}`, 'i').test(activeScope));
 };
 
+// A TODO scaffold item (init/dump drafts): never content. Same rule
+// filledItems applies to Alternatives/Invariants.
+// The scaffold form is "TODO:" (or a bare "TODO"); real content that starts
+// with the word ("Todo list for a team") is not a placeholder.
+const isTodoPlaceholder = (item) => /^TODO(?::|$)/i.test(String(item || '').trim());
+
+// The hard errors validateBrief emits for TODO placeholders in Goal, flows,
+// Out of scope or distilled: a draft may fail check, but only on these.
+const PLACEHOLDER_ERROR = /TODO placeholder/;
+
+// Words an item is worth; a backtick code span (`deploy(target)`) is one word.
+const countWords = (text) => {
+  let codeSpans = 0;
+  const rest = String(text || '').replace(/`[^`\n]*`/g, () => {
+    codeSpans += 1;
+    return ' ';
+  });
+  return codeSpans + (rest.match(/\S+/g) || []).length;
+};
+
+// Items of a section as its own check reads them: marker stripped, text kept.
+// Only TOP-LEVEL items count — a deeper-indented bullet or numbered line is a
+// sub-note of the item above it, ignored by counting and never an error — and
+// the top level is the smallest indentation among the section's list lines,
+// so a list indented as a whole still works. extractTopLevelListItems is the
+// one place that knows this rule.
+const BULLET_LINE = /^[-*+]\s+/;
+const NUMBERED_LINE = /^\d+[.)]\s+/;
+const sectionItems = (content, marker) => extractTopLevelListItems(content, marker);
+
+const placeholderError = (check, count) =>
+  `${check}: ${count} TODO placeholder${count === 1 ? '' : 's'} left (fill it in or delete it)`;
+
 // ---------------------------------------------------------------------------
 // 7 Hard Checks Validator
 // ---------------------------------------------------------------------------
@@ -165,26 +205,26 @@ export function validateBrief(content, options = {}) {
     errors.push(`template: invalid "${meta.template}" (must be one of: ${allowedTemplates.join(', ')})`);
   }
 
-  // 4. goal (1-3 bullets)
+  // 4. goal (1-3 bullets; TODO placeholders never count toward the minimum)
   const goalSec = getSection(/^Goal$/i);
+  const goalItems = sectionItems(goalSec?.content, BULLET_LINE);
+  const goalTodos = goalItems.filter(isTodoPlaceholder);
   if (!goalSec) {
     errors.push('goal: missing ## Goal section');
   } else if (duplicateOf(/^Goal$/i)) {
     errors.push('goal: duplicate ## Goal sections (merge them into one)');
-  } else {
-    const bullets = (goalSec.content || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^[-*+]\s+.+/.test(l));
-    if (bullets.length === 0) {
-      errors.push('goal: 0 bullets found (expected 1-3)');
-    } else if (bullets.length > 3) {
-      errors.push(`goal: ${bullets.length} bullets, max 3`);
-    }
+  } else if (goalTodos.length > 0) {
+    errors.push(placeholderError('goal', goalTodos.length));
+  } else if (goalItems.length === 0) {
+    errors.push('goal: 0 bullets found (expected 1-3)');
+  } else if (goalItems.length > 3) {
+    errors.push(`goal: ${goalItems.length} bullets, max 3`);
   }
 
   // 5. core flows (1-3 numbered items, allows 'Public API' for library template)
   const flowsSec = getSection(/^(Core flows|Public API)$/i);
+  const flowItems = sectionItems(flowsSec?.content, NUMBERED_LINE);
+  const flowTodos = flowItems.filter(isTodoPlaceholder);
   if (!flowsSec) {
     errors.push('flows: missing ## Core flows section');
   } else if (duplicateOf(/^(Core flows|Public API)$/i)) {
@@ -192,40 +232,56 @@ export function validateBrief(content, options = {}) {
   } else if (Object.keys(sections).filter((k) => /^(Core flows|Public API)$/i.test(k)).length > 1) {
     // Consumers read one flows section, so the other would be silently dropped.
     errors.push('flows: both ## Core flows and ## Public API present (keep one)');
-  } else {
-    const numbered = (flowsSec.content || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^\d+[.)]\s+.+/.test(l));
-    if (numbered.length === 0) {
-      errors.push('flows: 0 numbered flows found (expected 1-3 numbered items, e.g. "1. ..." or "1) ...")');
-    } else if (numbered.length > 3) {
-      errors.push(`flows: ${numbered.length} flows, max 3`);
-    }
+  } else if (flowTodos.length > 0) {
+    errors.push(placeholderError('flows', flowTodos.length));
+  } else if (flowItems.length === 0) {
+    errors.push('flows: 0 numbered flows found (expected 1-3 numbered items, e.g. "1. ..." or "1) ...")');
+  } else if (flowItems.length > 3) {
+    errors.push(`flows: ${flowItems.length} flows, max 3`);
   }
 
-  // 6. out of scope (>= 1 non-empty bullet)
+  // 6. out of scope (>= 1 non-empty bullet; TODO placeholders never count)
   const outOfScopeSec = getSection(/^Out of scope$/i);
+  const oosItems = sectionItems(outOfScopeSec?.content, BULLET_LINE);
+  const oosTodos = oosItems.filter(isTodoPlaceholder);
   if (!outOfScopeSec) {
     errors.push('out-of-scope: missing ## Out of scope section');
   } else if (duplicateOf(/^Out of scope$/i)) {
     errors.push('out-of-scope: duplicate ## Out of scope sections (merge them into one)');
-  } else {
-    const bullets = (outOfScopeSec.content || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^[-*+]\s+.+/.test(l));
-    if (bullets.length === 0) {
-      errors.push('out-of-scope: at least 1 bullet required');
-    }
+  } else if (oosTodos.length > 0) {
+    errors.push(placeholderError('out-of-scope', oosTodos.length));
+  } else if (oosItems.length === 0) {
+    errors.push('out-of-scope: at least 1 bullet required');
   }
 
   // 7. distilled (non-empty, <= 200 chars — code points, so one emoji is one char)
-  const distilledLen = [...String(meta.distilled || '').trim()].length;
+  const distilledValue = String(meta.distilled || '').trim();
+  const distilledLen = [...distilledValue].length;
   if (distilledLen === 0) {
     errors.push('distilled: missing or empty distilled one-liner in frontmatter');
+  } else if (isTodoPlaceholder(distilledValue)) {
+    errors.push('distilled: still a TODO placeholder');
   } else if (distilledLen > 200) {
     errors.push(`distilled: ${distilledLen} chars, max 200`);
+  }
+
+  // Thin content: an item too short to build from (or to cut anything with)
+  // is a warning, never a failure. TODO placeholders are already an error
+  // above; only real items warn.
+  for (const item of goalItems) {
+    if (!isTodoPlaceholder(item) && countWords(item) < 3) {
+      warnings.push(`thin: "${snip(item)}" is too short to build from; say who does what`);
+    }
+  }
+  for (const item of flowItems) {
+    if (!isTodoPlaceholder(item) && countWords(item) < 3) {
+      warnings.push(`thin: "${snip(item)}" is too short to build from; say who does what`);
+    }
+  }
+  for (const item of oosItems) {
+    if (!isTodoPlaceholder(item) && countWords(item) < 2) {
+      warnings.push(`thin: "${snip(item)}" is too short to cut scope; say what is excluded`);
+    }
   }
 
   // Soft Warnings
@@ -265,12 +321,18 @@ export function validateBrief(content, options = {}) {
     warnings.push(`invariants: ${invariantCount} bullets, recommended max 5`);
   }
 
+  // Demo / First test: optional "done when" and kill-criterion sections (1-2
+  // bullets each). Neither is required and TODO placeholders never count, so
+  // only an over-long filled section warns; there is no "missing" warning.
+  for (const [label, pattern] of [['demo', /^Demo$/i], ['first test', /^First test$/i]]) {
+    const count = filledItems(getSection(pattern)?.content).length;
+    if (count > 2) {
+      warnings.push(`${label}: ${count} bullets, keep it to 1-2`);
+    }
+  }
+
   // Two-product smell soft warning (advisory only)
-  const goalBullets = (goalSec?.content || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => /^[-*+]\s+.+/.test(l))
-    .map((l) => l.replace(/^[-*+]\s+/, '').trim());
+  const goalBullets = goalItems;
   const twoProductCandidates = [...goalBullets, (meta.distilled || '').trim()].filter(Boolean);
   // A merged idea is often justified rather than joined: "one CLI doing both jobs".
   // Alternatives count only after "Differs by:", where the brief describes itself.
@@ -323,8 +385,10 @@ export function validateBrief(content, options = {}) {
   };
 }
 
-// List items that carry content: init/dump scaffold TODO placeholders don't count.
-const filledItems = (text) => extractListItems(text).filter((b) => !/^TODO\b/i.test(b));
+// List items that carry content: init/dump scaffold TODO placeholders don't
+// count, and a sub-note under a TODO item does not make that item filled (the
+// top-level rule again — one place, extractTopLevelListItems).
+const filledItems = (text) => extractTopLevelListItems(text).filter((b) => !isTodoPlaceholder(b));
 
 const snip = (s, n = 40) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
@@ -378,7 +442,13 @@ function judgeBrief({ getSection, title, distilled }, warnings) {
     }
   }
 
-  return { alternatives, trust, trustTriggers, scopedOutSafety };
+  // Demo / First test: the observable "done when" outcome and the cheapest
+  // test of the riskiest assumption. Optional sections; a missing one never
+  // warns or fails — it only reports 'missing' so score can tip it.
+  const demo = filledItems(getSection(/^Demo$/i)?.content);
+  const firstTest = filledItems(getSection(/^First test$/i)?.content);
+
+  return { alternatives, trust, trustTriggers, scopedOutSafety, demo: demo.length > 0 ? 'ok' : 'missing', firstTest: firstTest.length > 0 ? 'ok' : 'missing' };
 }
 
 const safetyBulletsOf = (outOfScope) => extractListItems(outOfScope).filter((b) => SAFETY_CONTROL.test(b));
@@ -394,9 +464,9 @@ const safetyControlsIn = (line) =>
 
 export function scoreBrief(content) {
   const emptyCategories = {
-    scope: { score: 0, max: 30, outOfScopeBullets: 0 },
-    rabbitHoles: { score: 0, max: 40, detected: [], mitigated: [], mocked: [] },
-    alignment: { score: 0, max: 30, risksTagged: false, notesLean: false, templateMismatch: null },
+    scope: { score: 0, max: 30, outOfScopeBullets: 0, thinOutOfScope: 0 },
+    rabbitHoles: { score: 0, max: 40, detected: [], acknowledged: [], mitigated: [], mocked: [] },
+    alignment: { score: 0, max: 30, risksTagged: false, notesLean: false, templateMismatch: null, thinItems: false },
   };
 
   const valid = validateBrief(content);
@@ -424,20 +494,38 @@ export function scoreBrief(content) {
   const goal = getSec(/^Goal/i);
   const flows = getSec(/^(Core flows|Public API)/i);
 
-  // 1. Scope Cut Score (30 pts max)
-  const oosBullets = outOfScope
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => /^[-*+]\s+.+/.test(l)).length;
+  // 1. Scope Cut Score (30 pts max) — thin one-word bullets cut nothing, so
+  // only non-thin Out of scope bullets count toward the boundary.
+  const oosItems = sectionItems(outOfScope, BULLET_LINE);
+  const oosBullets = oosItems.length;
+  const thinOutOfScope = oosItems.filter((item) => !isTodoPlaceholder(item) && countWords(item) < 2);
+  const solidOosBullets = oosBullets - thinOutOfScope.length;
   let scopeScore = 0;
-  if (oosBullets >= 2) scopeScore = 30;
-  else if (oosBullets === 1) scopeScore = 15;
+  if (solidOosBullets >= 2) scopeScore = 30;
+  else if (solidOosBullets === 1) scopeScore = 15;
 
   // 2. Rabbit-Hole Immunity (40 pts max)
-  const activeScope = scrubScope(`${meta.name} ${goal} ${flows}`);
+  // Top-level Goal and flow items only: an indented sub-note ("- Consider
+  // push notifications" under a Goal) is a note, as in check, not scope.
+  const activeScope = scrubScope(
+    [meta.name, ...sectionItems(goal, BULLET_LINE), ...sectionItems(flows, NUMBERED_LINE)].join('\n')
+  );
   const detectedRabbitHoles = [];
+  const acknowledgedRabbitHoles = [];
   const mitigatedRabbitHoles = [];
   const mockedRabbitHoles = [];
+  // An acknowledged rabbit hole: a RISK:/ASSUMPTION: line in Risks &
+  // assumptions matches the same RABBIT_HOLES pattern, so the author has
+  // already named it (usually to call the match a false alarm). Naming it
+  // costs 5 points instead of 15 — cutting it in Out of scope is still the
+  // full-credit answer. A TRUST: line is about who acts, not about the hit.
+  const risksContent = getSec(/^Risks/i);
+  const ackLines = risksContent
+    ? risksContent
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^[-*+]\s+(RISK:|ASSUMPTION:)/i.test(l))
+    : [];
   // With a trust boundary in scope, a scoped-out safety control is a gap, not a
   // mitigation: those bullets never credit a rabbit hole as quarantined.
   const safetyCut = new Set(valid.judgment.trustTriggers.length > 0 ? safetyBulletsOf(outOfScope) : []);
@@ -452,6 +540,7 @@ export function scoreBrief(content) {
   for (const rh of RABBIT_HOLES) {
     if (rh.pattern.test(activeScope)) {
       detectedRabbitHoles.push(rh);
+      if (ackLines.some((l) => rh.pattern.test(l))) acknowledgedRabbitHoles.push(rh);
       continue;
     }
     const cuts = mitigatingLines.filter((l) => rh.pattern.test(l));
@@ -460,12 +549,13 @@ export function scoreBrief(content) {
     else mitigatedRabbitHoles.push(rh);
   }
 
-  const penalty = detectedRabbitHoles.length * 15;
+  // 5 points per acknowledged hit, 15 per unacknowledged one, floored at 0.
+  const unacknowledgedCount = detectedRabbitHoles.length - acknowledgedRabbitHoles.length;
+  const penalty = acknowledgedRabbitHoles.length * 5 + unacknowledgedCount * 15;
   const rabbitHoleScore = Math.max(0, 40 - penalty);
 
   // 3. Template-Flow Alignment & Risk Awareness (30 pts max)
   let alignmentScore = 15; // base for valid template
-  const risksContent = getSec(/^Risks/i);
   const risksTagged = Boolean(risksContent) && /[-*+]\s+(ASSUMPTION:|RISK:)/i.test(risksContent);
   if (risksTagged) alignmentScore += 10;
   const notesContent = getSec(/^Notes$/i);
@@ -490,6 +580,14 @@ export function scoreBrief(content) {
     }
   }
 
+  // Thin Goal/flow items: too few words to build from, so the brief does not
+  // yet say who does what. Sub-notes are not items, so only top-level items
+  // are checked (the same items the caps count).
+  const thinItems = [...sectionItems(goal, BULLET_LINE), ...sectionItems(flows, NUMBERED_LINE)].some(
+    (item) => !isTodoPlaceholder(item) && countWords(item) < 3
+  );
+  if (thinItems) alignmentScore = Math.max(0, alignmentScore - 10);
+
   const totalScore = Math.min(100, Math.max(0, scopeScore + rabbitHoleScore + alignmentScore));
 
   let letterGrade = 'F';
@@ -499,13 +597,19 @@ export function scoreBrief(content) {
   else if (totalScore >= 60) letterGrade = 'D';
 
   let grade = 'HIGH RISK';
+  // The word follows the letter, so a 75 reads C, not "GOOD": A (>=90)
+  // EXCELLENT, B (>=80) GOOD, C and D (>=60) MODERATE, F (<60) HIGH RISK.
   if (totalScore >= 90) grade = 'EXCELLENT';
-  else if (totalScore >= 75) grade = 'GOOD';
-  else if (totalScore >= 50) grade = 'MODERATE';
+  else if (totalScore >= 80) grade = 'GOOD';
+  else if (totalScore >= 60) grade = 'MODERATE';
 
   const tips = [];
   for (const drh of detectedRabbitHoles) {
-    tips.push(`⚠️ Detected ${drh.label}: ${drh.fix} (-15 pts)`);
+    if (acknowledgedRabbitHoles.includes(drh)) {
+      tips.push(`◑ Acknowledged ${drh.label}: named in Risks (-5 pts)`);
+    } else {
+      tips.push(`⚠️ Detected ${drh.label}: ${drh.fix} (-15 pts); or name it in a RISK: line if it is a false alarm (-5)`);
+    }
   }
   for (const mrh of mitigatedRabbitHoles) {
     tips.push(`✓ Mitigated ${mrh.label}: explicitly marked in Out of scope`);
@@ -513,8 +617,11 @@ export function scoreBrief(content) {
   for (const krh of mockedRabbitHoles) {
     tips.push(`◐ Mocked ${krh.label}: Out of scope cuts only the real one, Goal/flows still build a mock; it costs a flow, keep it only if it is the demo (score unchanged)`);
   }
-  if (oosBullets < 2) {
+  if (solidOosBullets < 2) {
     tips.push('💡 Add ≥2 non-goals to ## Out of scope to strengthen the prototype boundary.');
+  }
+  if (thinItems) {
+    tips.push('💡 Thin Goal/flow items (under 3 words): say who does what so it can be built (-10 pts).');
   }
   if (templateMismatch) {
     tips.push(`💡 Alignment notice: ${templateMismatch}`);
@@ -532,6 +639,9 @@ export function scoreBrief(content) {
   }
   if (valid.judgment.trustTriggers.length > 0 && filledItems(getSec(/^Invariants$/i)).length === 0) {
     tips.push('💡 Trust boundary in scope: add ## Invariants (≤5 rules every flow must obey, e.g. "the change being judged never edits its own gate").');
+  }
+  if (valid.judgment.demo === 'missing') {
+    tips.push('💡 Add ## Demo: one observable "done when" line, so you know when the prototype works.');
   }
 
   return {
@@ -552,11 +662,15 @@ export function scoreBrief(content) {
         score: scopeScore,
         max: 30,
         outOfScopeBullets: oosBullets,
+        thinOutOfScope: thinOutOfScope.length,
       },
       rabbitHoles: {
         score: rabbitHoleScore,
         max: 40,
+        // detected keeps ALL hits (acknowledged included) so existing
+        // consumers keep working; acknowledged is the subset named in Risks.
         detected: detectedRabbitHoles.map((rh) => ({ label: rh.label, fix: rh.fix })),
+        acknowledged: acknowledgedRabbitHoles.map((rh) => rh.label),
         mitigated: mitigatedRabbitHoles.map((rh) => rh.label),
         mocked: mockedRabbitHoles.map((rh) => rh.label),
       },
@@ -566,6 +680,7 @@ export function scoreBrief(content) {
         risksTagged,
         notesLean,
         templateMismatch,
+        thinItems,
       },
     },
     warnings: valid.warnings,
@@ -813,8 +928,47 @@ export function cmdScore(args) {
     for (const tip of result.tips) {
       console.log(`  ${tip}`);
     }
+    for (const line of describeNextStep(content, briefPath)) console.log(`  ${line}`);
   }
   return 0;
+}
+
+export const I2P_URL = 'https://github.com/ahmed-3m/idea2prototype';
+
+/** Directory-safe slug from a brief name ('Plant Pulse!' → 'plant-pulse'). */
+export function projectSlug(name) {
+  return String(name ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+}
+
+/** Quote a path for a copy-pasteable command: bare when it is shell-safe,
+ *  else double-quoted so sh reads it back unchanged (and PowerShell/cmd keep
+ *  it one argument). A backslash is never left bare; inside the quotes it is
+ *  doubled only where sh would treat it as an escape (before \ " $ ` or the
+ *  closing quote), so a Windows path like "C:\x y\b.md" stays readable. */
+export function shellArg(p) {
+  const str = String(p);
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(str)) return str;
+  return `"${str.replace(/\\(?=[\\"$`]|$)/g, '\\\\').replace(/(["$`])/g, '\\$1')}"`;
+}
+
+/** Optional next step after a passing score: a recommendation, never a requirement. */
+export function describeNextStep(content, briefPath) {
+  const meta = validateBrief(content).meta;
+  const slug = projectSlug(meta.name);
+  // Scored from stdin: there is no file to point at, and ./brief.md may hold a
+  // different idea, so ask for the brief to be saved first and name that file.
+  const fromStdin = !briefPath || briefPath === '-';
+  const file = fromStdin ? `ideas/${slug}.md` : briefPath;
+  const save = fromStdin ? `save this brief to ${file}, then ` : '';
+  const isDefault = !fromStdin && resolve(process.cwd(), file) === resolve(process.cwd(), 'brief.md');
+  if (meta.template === 'none') {
+    return [`${c.cyan('next (optional):')} ${save}b2i export ${shellArg(file)} --format prd — or keep the brief as is.`];
+  }
+  return [
+    `${c.cyan('next (optional):')} ${save}b2i handoff ./${slug}${isDefault ? '' : ` --brief ${shellArg(file)}`} — scaffold with idea2prototype (${I2P_URL})`,
+    `  ${c.dim('or --target raw (zero-dep PROTOTYPE.md), b2i export, or keep the brief as is.')}`,
+  ];
 }
 
 // One line naming what a doability number does not cover; '' when nothing is open.
@@ -826,8 +980,60 @@ function describeNotChecked(judgment) {
   return open.length ? `Not checked: ${open.join(', ')}.` : '';
 }
 
+// A markdown file is a brief only when its frontmatter names our schema
+// family (b2i-brief@1 today, b2i-brief@N tomorrow).
+const isBriefContent = (content) => String(parseFrontmatter(content).meta.schema || '').startsWith('b2i-brief@');
+
+/** Candidate brief paths: ./brief.md and ./ideas/*.md (no dir), or <dir>/*.md
+ *  (with a dir). Never recursive; a missing or unreadable directory is empty. */
+export function collectBriefFiles(dirArg) {
+  const candidates = [];
+  const addMarkdown = (dir) => {
+    try {
+      for (const name of readdirSync(dir).sort()) {
+        if (name.toLowerCase().endsWith('.md')) candidates.push(join(dir, name));
+      }
+    } catch {
+      // missing or unreadable directory: nothing to list there
+    }
+  };
+  if (dirArg) {
+    addMarkdown(resolve(process.cwd(), dirArg));
+  } else {
+    const root = resolve(process.cwd(), 'brief.md');
+    if (existsSync(root)) candidates.push(root);
+    addMarkdown(resolve(process.cwd(), 'ideas'));
+  }
+  return candidates;
+}
+
+/** One row of the ideas inbox: everything `list` reports about a brief file. */
+function briefRow(absPath, content) {
+  const valid = validateBrief(content);
+  const scored = valid.ok ? scoreBrief(content) : null;
+  // Only the platform separator becomes '/': on POSIX a backslash is part of
+  // a file name (ideas/team\\notes.md) and must round-trip into `check`.
+  const displayPath = relative(process.cwd(), absPath).split(sep).join('/');
+  return {
+    path: displayPath,
+    name: valid.meta.name || basename(absPath, '.md'),
+    status: valid.ok ? 'ready' : 'draft',
+    score: scored ? scored.score : null,
+    letterGrade: scored ? scored.letterGrade : null,
+    distilled: snip(valid.meta.distilled || '', 60),
+    errors: valid.errors,
+  };
+}
+
+// Ready briefs first, then the higher score, then the name (A < Z).
+const byInboxRank = (a, b) =>
+  (a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1) ||
+  (b.score ?? -1) - (a.score ?? -1) ||
+  (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
 export function cmdList(args) {
   const isJson = args.includes('--json');
+  const dirArg = args.find((a) => !a.startsWith('--')) || null;
   const info = {
     tool: 'brainstorm2idea',
     version: VERSION,
@@ -835,12 +1041,42 @@ export function cmdList(args) {
     templates: VALID_TEMPLATES,
   };
 
+  // Scan the inbox: a file that is not a brief, or cannot be read, is skipped
+  // — the inbox never crashes on a stray note.
+  const briefs = [];
+  for (const file of collectBriefFiles(dirArg)) {
+    try {
+      // Regular files only (symlinks to one are followed): a FIFO or device
+      // named *.md would block readFileSync and hang the whole inbox.
+      if (!statSync(file).isFile()) continue;
+      const content = readFileSync(file, 'utf8');
+      if (!isBriefContent(content)) continue;
+      briefs.push(briefRow(file, content));
+    } catch {
+      // unreadable file (or a directory named *.md): skip it
+    }
+  }
+  briefs.sort(byInboxRank);
+
   if (isJson) {
-    console.log(JSON.stringify(info, null, 2));
+    console.log(JSON.stringify({ ok: true, ...info, briefs }, null, 2));
   } else {
     console.log(`${c.bold('brainstorm2idea')} ${c.dim(`v${VERSION}`)}`);
     console.log(`  schema:    ${c.cyan(SCHEMA_VERSION)}`);
     console.log(`  templates: ${c.cyan(VALID_TEMPLATES.join(', '))}`);
+    if (briefs.length === 0) {
+      console.log(`\n${c.dim('No briefs found. Start one: b2i init <name> --output ideas/<name>.md')}`);
+    } else {
+      console.log(`\n  briefs (${briefs.length}):`);
+      // Briefs in ./ideas may come from anywhere: strip C0/C1 control
+      // characters so a crafted name or pitch cannot inject terminal escapes.
+      const safe = (s) => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+      for (const b of briefs) {
+        const status = b.status === 'ready' ? c.green('ready') : c.yellow('draft');
+        const score = b.status === 'ready' ? `${b.score}/${b.letterGrade}` : '-';
+        console.log(`  ${status.padEnd(5)}  ${score.padEnd(5)}  ${safe(b.name)} — ${safe(b.distilled)}  ${c.dim(safe(b.path))}`);
+      }
+    }
   }
   return 0;
 }
@@ -858,10 +1094,20 @@ export function resolveBriefOutput(outputPath) {
 
 /**
  * spark and dump, like init, never clobber an existing brief unless --force.
+ * A missing parent directory (e.g. --output ideas/x.md in a fresh folder) is
+ * created first, so the ideas inbox works without a manual mkdir.
  * `wx` makes the no-overwrite create atomic, so two concurrent writers can't
  * both pass an existence check. Returns an error message, or null once written.
  */
 function writeBriefNoClobber(path, content, force) {
+  // The parent directory is its own step: EEXIST here means a FILE sits where
+  // the folder should be, which --force cannot fix.
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+  } catch (e) {
+    if (e.code === 'EEXIST' || e.code === 'ENOTDIR') return `cannot create folder ${dirname(path)}: a file with that name is in the way (rename it or choose another --output)`;
+    throw e;
+  }
   try {
     writeFileSync(path, content, { encoding: 'utf8', flag: force ? 'w' : 'wx' });
     return null;
@@ -1005,7 +1251,9 @@ export function toI2pArg(value) {
 }
 
 // Optional sections carried through handoff after Notes, in this order.
-const JUDGMENT_SECTIONS = ['Alternatives', 'Invariants'];
+// Demo / First test come first: they tell the builder when the prototype is
+// done and what to check before building more.
+const JUDGMENT_SECTIONS = ['Demo', 'First test', 'Alternatives', 'Invariants'];
 // An unfilled init/dump scaffold (only TODO items) is not carried downstream.
 const isScaffoldOnly = (body) => extractListItems(body).length > 0 && filledItems(body).length === 0;
 
@@ -1064,6 +1312,11 @@ export function mergeSectionsIntoPrototype(prototypeContent, briefResult) {
  * @param {string|null} i2pOverride
  * @returns {{ cmd: string, cmdArgs: string[] } | null}
  */
+// The default i2p handoff tracks idea2prototype's current major, not @latest:
+// 1.x minors (new templates included) arrive without a b2i release, while a
+// breaking 2.0 cannot silently break every handoff. Bump with a b2i release.
+export const I2P_PACKAGE = '@ahmed-3m/idea2prototype@1';
+
 export function resolveI2pInvocation(i2pOverride) {
   if (process.env.B2I_HANDOFF_CMD) {
     return null;
@@ -1077,10 +1330,10 @@ export function resolveI2pInvocation(i2pOverride) {
   if (process.platform === 'win32') {
     const npxCli = join(dirname(process.execPath), 'node_modules/npm/bin/npx-cli.js');
     if (existsSync(npxCli)) {
-      return { cmd: process.execPath, cmdArgs: [npxCli, '-y', '@ahmed-3m/idea2prototype@latest'] };
+      return { cmd: process.execPath, cmdArgs: [npxCli, '-y', I2P_PACKAGE] };
     }
   }
-  return { cmd: 'npx', cmdArgs: ['-y', '@ahmed-3m/idea2prototype@latest'] };
+  return { cmd: 'npx', cmdArgs: ['-y', I2P_PACKAGE] };
 }
 
 /**
@@ -1156,6 +1409,69 @@ export function introspectI2pTemplates(i2pInvocation) {
   }
 }
 
+/**
+ * Move the source brief into the scaffolded project as <dir>/brief.md, so it
+ * survives handoff checkable, scoreable and refinable — PROTOTYPE.md alone
+ * has no frontmatter to check. The copy is the exact bytes that were
+ * validated and merged (`briefBytes`), never a re-read of the source.
+ *
+ * Publishing is staged: the bytes go to a temp file next to the destination,
+ * which is hard-linked into place only once fully written, so a failed write
+ * never leaves a partial brief.md. A link never replaces an existing file, so
+ * <dir>/brief.md is never overwritten. Where hard links are unsupported
+ * there is no atomic, no-overwrite way to publish, so nothing is published
+ * and the source stays put (no-link). The source is removed only if it still
+ * holds the handed-off bytes; otherwise it stays, and so does any source we
+ * cannot delete. Returns { path, moved, reason } — path is where the
+ * handed-off brief lives now; reason is moved | copied | source-changed |
+ * exists | no-link | copy-failed.
+ */
+function moveBriefIntoProject(targetDir, resolvedBrief, briefBytes) {
+  const dest = join(targetDir, 'brief.md');
+  const tmp = join(targetDir, `.brief.md.${process.pid}.tmp`);
+  try {
+    writeFileSync(tmp, briefBytes, { flag: 'wx' });
+    try {
+      linkSync(tmp, dest);
+    } catch (e) {
+      if (e.code === 'EEXIST') return { path: resolvedBrief, moved: false, reason: 'exists' };
+      // No hard links on this filesystem (EPERM, ENOTSUP, …). A plain copy is
+      // not atomic and could leave a partial brief.md, so publish nothing.
+      return { path: resolvedBrief, moved: false, reason: 'no-link' };
+    }
+  } catch {
+    return { path: resolvedBrief, moved: false, reason: 'copy-failed' };
+  } finally {
+    try { unlinkSync(tmp); } catch { /* never created */ }
+  }
+  let current = null;
+  try {
+    current = readFileSync(resolvedBrief);
+  } catch {
+    // gone already: nothing left to remove
+  }
+  if (current && !current.equals(briefBytes)) return { path: dest, moved: false, reason: 'source-changed' };
+  if (current) {
+    try {
+      unlinkSync(resolvedBrief);
+    } catch {
+      return { path: dest, moved: false, reason: 'copied' };
+    }
+  }
+  return { path: dest, moved: true, reason: 'moved' };
+}
+
+// One output line naming where the brief went: moved, or why it stayed put.
+const briefOutcomeLine = (move, dir, briefPath) => {
+  const dest = join(dir, 'brief.md');
+  if (move.reason === 'exists') return `${dest} already exists — source brief left at ${briefPath}`;
+  if (move.reason === 'copy-failed') return `could not copy to ${dest} — source brief left at ${briefPath}`;
+  if (move.reason === 'no-link') return `${dest} not written (this filesystem has no hard links for an atomic copy) — source brief left at ${briefPath}`;
+  if (move.reason === 'copied') return `${dest} (copied; could not remove the source, so ${briefPath} is still there too)`;
+  if (move.reason === 'source-changed') return `${dest} (the brief as handed off; ${briefPath} changed during handoff and was kept)`;
+  return `${dest} (moved from ${briefPath})`;
+};
+
 export function cmdHandoff(args) {
   const isJson = args.includes('--json');
   const isDryRun = args.includes('--dry-run');
@@ -1218,7 +1534,10 @@ export function cmdHandoff(args) {
     return 1;
   }
 
-  const briefContent = readFileSync(resolvedBrief, 'utf8');
+  // Read once: these exact bytes are validated, merged and copied into the
+  // project, so <dir>/brief.md always matches PROTOTYPE.md.
+  const briefBytes = readFileSync(resolvedBrief);
+  const briefContent = briefBytes.toString('utf8');
 
   // i2p never scaffolds into a non-empty directory; say so before introspection
   // (which may run npx) or any i2p call, dry runs included, and name a fresh
@@ -1233,8 +1552,7 @@ export function cmdHandoff(args) {
   const peek = validateBrief(briefContent).meta;
   const i2pDir = resolve(process.cwd(), dir);
   if (targetMode === 'i2p' && peek.template !== 'none' && !process.env.B2I_HANDOFF_CMD && nonEmptyDir(i2pDir)) {
-    const base = String(peek.name).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+    const base = projectSlug(peek.name);
     let slug = base;
     for (let n = 2; resolve(process.cwd(), slug) === i2pDir || nonEmptyDir(resolve(process.cwd(), slug)); n++) slug = `${base}-${n}`;
     const err = `"${dir}" is not empty and idea2prototype only scaffolds into a new or empty directory — run: b2i handoff ./${slug}`;
@@ -1243,27 +1561,35 @@ export function cmdHandoff(args) {
     return 1;
   }
 
-  // Introspection (computed before pre-flight verdict is finalized, but after brief is loaded)
+  let briefResult = validateBrief(briefContent);
+  let liveTemplateAcceptedNote = null;
+
+  // Introspection may run npx (a cold or offline fetch can take up to the 45s
+  // timeout), so it only runs when its answer can change the outcome: a valid
+  // brief, or one whose only errors are template-enum errors (a template a newer
+  // i2p may know). A brief failing for any other reason, or template: none,
+  // never waits on the network.
+  const isTemplateEnumError = (e) => e.startsWith('template: invalid');
+  const onlyTemplateErrors = briefResult.errors.length > 0 && briefResult.errors.every(isTemplateEnumError);
   const pinnedI2pTemplates = VALID_TEMPLATES.filter((t) => t !== 'none');
   let introspection;
   let i2pInvocation = null;
   if (targetMode === 'raw') {
-    introspection = { source: 'pinned', reason: 'not-appplied', templates: pinnedI2pTemplates };
+    introspection = { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates };
   } else {
     i2pInvocation = resolveI2pInvocation(i2pOverride);
-    introspection = introspectI2pTemplates(i2pInvocation);
+    const needsIntrospection = briefResult.meta.template !== 'none' && (briefResult.ok || onlyTemplateErrors);
+    introspection = needsIntrospection
+      ? introspectI2pTemplates(i2pInvocation)
+      : { source: 'pinned', reason: 'skipped', templates: pinnedI2pTemplates };
   }
-
-  let briefResult = validateBrief(briefContent);
-  let liveTemplateAcceptedNote = null;
 
   // Two-step template validation:
   // If pinned validation failed, but every error is a template-enum error,
   // introspection is live, and the brief's template is in the live set:
   // re-validate with live templates.
   if (!briefResult.ok && targetMode === 'i2p' && introspection.source === 'live') {
-    const isTemplateEnumError = (e) => e.startsWith('template: invalid');
-    if (briefResult.errors.length > 0 && briefResult.errors.every(isTemplateEnumError)) {
+    if (onlyTemplateErrors) {
       if (introspection.templates.includes(briefResult.meta.template)) {
         const liveAllowed = Array.from(new Set([...introspection.templates, 'none']));
         const liveRecheck = validateBrief(briefContent, { templates: liveAllowed });
@@ -1350,12 +1676,12 @@ export function cmdHandoff(args) {
           target: 'raw',
           dir,
           prototypePreview: content,
-          introspection: { source: 'pinned', reason: 'not-appplied', templates: pinnedI2pTemplates },
+          introspection: { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates },
         }, null, 2));
       } else {
         console.log('Brainstorm2idea handoff — DRY RUN (raw target)');
         console.log(`  target dir: ${dir}`);
-        console.log(`  templates: pinned fallback (not-appplied)`);
+        console.log(`  templates: pinned fallback (not-applied)`);
         console.log('\nPreview of PROTOTYPE.md:\n' + '-'.repeat(40) + '\n' + content + '-'.repeat(40));
       }
       return 0;
@@ -1372,11 +1698,9 @@ export function cmdHandoff(args) {
     }
     writeFileSync(targetPrototype, content.trimEnd() + '\n', 'utf8');
 
-    try {
-      unlinkSync(resolvedBrief);
-    } catch {
-      // ignore unlink failure
-    }
+    // The brief is MOVED into the project (verbatim, never overwritten), not
+    // destroyed: <dir>/brief.md is what keeps it checkable after the merge.
+    const briefMove = moveBriefIntoProject(targetDir, resolvedBrief, briefBytes);
 
     if (isJson) {
       console.log(JSON.stringify({
@@ -1387,12 +1711,15 @@ export function cmdHandoff(args) {
         template,
         name,
         prototype: targetPrototype,
-        introspection: { source: 'pinned', reason: 'not-appplied', templates: pinnedI2pTemplates },
+        briefPath: briefMove.path,
+        briefOutcome: briefMove.reason,
+        introspection: { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates },
       }, null, 2));
     } else {
       console.log('Brainstorm2idea handoff — SUCCESS (raw target)');
       console.log(`  project: ${dir} (${template} template)`);
-      console.log(`  spec:    ${join(dir, 'PROTOTYPE.md')} (source brief moved)`);
+      console.log(`  spec:    ${join(dir, 'PROTOTYPE.md')}`);
+      console.log(`  brief:   ${briefOutcomeLine(briefMove, dir, briefPath)}`);
       console.log(`\nNext steps:`);
       console.log(`  cd ${dir}`);
       console.log(`  Implement flows according to ${join(dir, 'PROTOTYPE.md')}`);
@@ -1473,7 +1800,7 @@ export function cmdHandoff(args) {
     // Check for offline/network failure
     const isOffline = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ERR_INTERNET_DISCONNECTED|FetchError/i.test(stderr) || spawnRes.error?.code === 'ENOENT';
     if (isOffline) {
-      const retryCmd = `npx @ahmed-3m/idea2prototype@latest new ${dir} --template ${template} --name "${i2pName}" --idea "${i2pIdea}"`;
+      const retryCmd = `npx ${I2P_PACKAGE} new ${dir} --template ${template} --name "${i2pName}" --idea "${i2pIdea}"`;
       if (isJson) {
         console.log(JSON.stringify({ ok: false, status: 'degraded_offline', retryCommand: retryCmd, error: stderr }, null, 2));
       } else {
@@ -1506,12 +1833,9 @@ export function cmdHandoff(args) {
   const merged = mergeSectionsIntoPrototype(existingPrototype, briefResult);
   writeFileSync(targetPrototype, merged, 'utf8');
 
-  // Delete source brief only on full success
-  try {
-    unlinkSync(resolvedBrief);
-  } catch {
-    // If delete fails, do not fail the handoff
-  }
+  // Delete source brief only on full success — and only after a verbatim
+  // copy landed in the project, so the brief is never lost.
+  const briefMove = moveBriefIntoProject(resolve(process.cwd(), dir), resolvedBrief, briefBytes);
 
   if (isJson) {
     const successPayload = {
@@ -1522,6 +1846,8 @@ export function cmdHandoff(args) {
       template,
       name,
       prototype: targetPrototype,
+      briefPath: briefMove.path,
+      briefOutcome: briefMove.reason,
       introspection: introspectionPayload,
     };
     if (liveTemplateAcceptedNote) {
@@ -1534,11 +1860,15 @@ export function cmdHandoff(args) {
     if (liveTemplateAcceptedNote) {
       console.log(`  note:    ${liveTemplateAcceptedNote}`);
     }
-    console.log(`  brief:   merged into ${dir}/PROTOTYPE.md (source brief moved)`);
+    console.log(`  merged:  ${dir}/PROTOTYPE.md`);
+    console.log(`  brief:   ${briefOutcomeLine(briefMove, dir, briefPath)}`);
     console.log(`\nNext steps:`);
     console.log(`  cd ${dir}`);
     console.log(`  npm run check`);
-    console.log(`  Read ${dir}/AGENTS.md and start building Core Flow 1!`);
+    // Only some i2p templates ship an AGENTS.md (cli on i2p 1.3.0 does not);
+    // never point at a file the scaffold did not write.
+    const guide = existsSync(resolve(process.cwd(), dir, 'AGENTS.md')) ? 'AGENTS.md' : 'PROTOTYPE.md';
+    console.log(`  Read ${dir}/${guide} and start building Core Flow 1!`);
   }
 
   return 0;
@@ -1547,6 +1877,11 @@ export function cmdHandoff(args) {
 // ---------------------------------------------------------------------------
 // Export Engine: Prompt, GitHub Issues, PRD, JSON (b2i export)
 // ---------------------------------------------------------------------------
+
+// template: none is a brief-only, non-software brief: there is no prototype to
+// kick an agent off on and no issue list to build, so those exports refuse
+// rather than promise a build. PRD and JSON stay available.
+const TEMPLATE_NONE_EXPORT_ERROR = 'export: template none is a non-software brief; use --format prd or --format json';
 
 export function exportBrief(content, options = {}) {
   const format = (options.format || 'prompt').toLowerCase();
@@ -1567,18 +1902,31 @@ export function exportBrief(content, options = {}) {
   const template = meta.template || 'web';
   const distilled = meta.distilled || '';
 
+  // A non-software brief cannot become a "build a prototype" prompt or an
+  // issue checklist; the PRD (minus architecture) and the JSON payload can.
+  if (template.toLowerCase() === 'none' && (format === 'prompt' || format === 'issues')) {
+    throw new Error(TEMPLATE_NONE_EXPORT_ERROR);
+  }
+
   const getSectionContent = (pattern) => {
     const key = Object.keys(sections).find((k) => pattern.test(k));
     return key ? sections[key] : '';
   };
 
-  const goals = extractListItems(getSectionContent(/^Goal/i));
-  const flows = extractListItems(getSectionContent(/^(Core flows|Public API)/i));
-  const outOfScope = extractListItems(getSectionContent(/^Out of scope/i));
+  // Top-level items, as check counts them; an indented sub-note rides along
+  // on its parent instead of becoming a Goal, flow or cut of its own.
+  const withNotes = { withNotes: true };
+  const goals = extractTopLevelListItems(getSectionContent(/^Goal/i), BULLET_LINE, withNotes);
+  const flows = extractTopLevelListItems(getSectionContent(/^(Core flows|Public API)/i), NUMBERED_LINE, withNotes);
+  const outOfScope = extractTopLevelListItems(getSectionContent(/^Out of scope/i), BULLET_LINE, withNotes);
   const risks = extractListItems(getSectionContent(/^Risks/i));
   const notes = extractListItems(getSectionContent(/^Notes/i));
   const alternatives = filledItems(getSectionContent(/^Alternatives$/i));
   const invariants = filledItems(getSectionContent(/^Invariants$/i));
+  // Demo / First test: an unfilled (TODO-only) section is never exported,
+  // same rule as Alternatives and Invariants.
+  const demo = filledItems(getSectionContent(/^Demo$/i));
+  const firstTest = filledItems(getSectionContent(/^First test$/i));
   // TRUST: lines stay in `risks` (unchanged) and are also lifted out as security requirements.
   const isTrust = (r) => /^TRUST:/i.test(r);
   const trust = risks.filter(isTrust).map((r) => r.replace(/^TRUST:\s*/i, ''));
@@ -1600,6 +1948,8 @@ export function exportBrief(content, options = {}) {
       alternatives,
       invariants,
       trust,
+      demo,
+      firstTest,
       score: {
         total: scoreRes.score,
         grade: scoreRes.grade,
@@ -1620,8 +1970,20 @@ export function exportBrief(content, options = {}) {
     out += goals.map((g) => `- ${g}`).join('\n') + '\n\n';
     out += `## Core User Flows / Implementation Scope\n`;
     out += flows.map((f, i) => `${i + 1}. ${f}`).join('\n') + '\n\n';
+    if (demo.length > 0) {
+      out += `## Definition of Done\n`;
+      out += demo.map((d) => `- ${d}`).join('\n') + '\n\n';
+    }
+    if (firstTest.length > 0) {
+      out += `## First Test (run before building more)\n`;
+      out += firstTest.map((t) => `- ${t}`).join('\n') + '\n\n';
+    }
     out += `## Strict Non-Goals (Out of Scope — DO NOT IMPLEMENT)\n`;
     out += outOfScope.map((o) => `- ❌ ${o}`).join('\n') + '\n';
+    if (alternatives.length > 0) {
+      out += `\n## Existing Alternatives (keep the stated difference; do not rebuild these)\n`;
+      out += alternatives.map((a) => `- ${a}`).join('\n') + '\n';
+    }
     if (invariants.length > 0) {
       out += `\n## Hard Constraints (Invariants — every flow must obey)\n`;
       out += invariants.map((v) => `- ${v}`).join('\n') + '\n';
@@ -1655,7 +2017,11 @@ export function exportBrief(content, options = {}) {
     out += `### Phase 1: Foundations & Scaffolding\n`;
     out += `- [ ] Initialize repository structure for \`${template}\` template\n`;
     out += `- [ ] Configure local build/run scripts and test runner\n`;
-    out += `- [ ] Add basic smoke test ensuring harness runs cleanly\n\n`;
+    out += `- [ ] Add basic smoke test ensuring harness runs cleanly\n`;
+    if (firstTest.length > 0) {
+      out += `- [ ] Run first test: ${firstTest.join(' ')}\n`;
+    }
+    out += `\n`;
     out += `### Phase 2: Core User Flows\n`;
     out += flows.map((f) => `- [ ] ${f}`).join('\n') + '\n\n';
     out += `### Phase 3: Scope Guard & Hardening\n`;
@@ -1665,6 +2031,9 @@ export function exportBrief(content, options = {}) {
     out += `- [ ] End-to-end verification of all core flows\n`;
     out += `- [ ] Document quickstart in README\n\n`;
     out += `## Acceptance Criteria\n`;
+    if (demo.length > 0) {
+      out += demo.map((d) => `- [ ] **Demo**: ${d}`).join('\n') + '\n';
+    }
     out += goals.map((g) => `- [ ] **Goal Met**: ${g}`).join('\n') + '\n';
     out += flows.map((f) => `- [ ] **Flow Verified**: ${f}`).join('\n');
     return out.trimEnd() + '\n';
@@ -1688,24 +2057,51 @@ export function exportBrief(content, options = {}) {
     out += outOfScope.map((o) => `- ⛔ **Non-Goal**: ${o}`).join('\n') + '\n\n';
     out += `### 4. Functional Requirements & Flows\n`;
     out += flows.map((f, i) => `${i + 1}. **Flow ${i + 1}**: ${f}`).join('\n') + '\n\n';
-    out += `### 5. Technical Architecture (${template.toUpperCase()})\n`;
-    out += `- **Template Archetype**: \`${template}\`\n`;
-    out += `- **Data & State**: Keep in-memory or single local file (JSON/SQLite). No external database clusters or cloud infrastructure for prototype.\n`;
-    out += `- **Dependencies**: Keep runtime dependencies minimal or zero.\n\n`;
+    // Invariants and TRUST: lines constrain every flow, so they sit with the
+    // requirements (TRUST: lines also stay in Assumptions & Risks, as in json).
+    if (invariants.length > 0) {
+      out += `**Invariants (every flow must obey)**\n`;
+      out += invariants.map((v) => `- ${v}`).join('\n') + '\n\n';
+    }
+    if (trust.length > 0) {
+      out += `**Security Requirements (Trust Boundaries)**\n`;
+      out += trust.map((t) => `- 🔒 ${t}`).join('\n') + '\n\n';
+    }
+    // template: none has no software stack to describe, so the PRD skips the
+    // Technical Architecture section; the numbering continues without a gap.
+    let next = 5;
+    if (template.toLowerCase() !== 'none') {
+      const dataState = template.toLowerCase() === 'library'
+        ? 'No persistence: pure functions over caller-supplied input; file or network I/O stays at the edges, if any.'
+        : 'Keep in-memory or single local file (JSON/SQLite). No external database clusters or cloud infrastructure for prototype.';
+      out += `### 5. Technical Architecture (${template.toUpperCase()})\n`;
+      out += `- **Template Archetype**: \`${template}\`\n`;
+      out += `- **Data & State**: ${dataState}\n`;
+      out += `- **Dependencies**: Keep runtime dependencies minimal or zero.\n\n`;
+      next = 6;
+    }
     if (risks.length > 0) {
-      out += `### 6. Assumptions & Risks\n`;
+      out += `### ${next++}. Assumptions & Risks\n`;
       out += risks.map((r) => `- ⚠️ ${r}`).join('\n') + '\n\n';
     }
     if (notes.length > 0) {
-      out += `### 7. Implementation Notes\n`;
+      out += `### ${next++}. Implementation Notes\n`;
       out += notes.map((n) => `- ℹ️ ${n}`).join('\n') + '\n\n';
     }
     if (alternatives.length > 0) {
-      out += `### 8. Alternatives (Prior Art)\n`;
+      out += `### ${next++}. Alternatives (Prior Art)\n`;
       out += alternatives.map((a) => {
         const at = a.indexOf(': ');
         return at > 0 ? `- **${a.slice(0, at)}**: ${a.slice(at + 2)}` : `- ${a}`;
       }).join('\n') + '\n\n';
+    }
+    if (demo.length > 0) {
+      out += `### ${next++}. Demo (Definition of Done)\n`;
+      out += demo.map((d) => `- ${d}`).join('\n') + '\n\n';
+    }
+    if (firstTest.length > 0) {
+      out += `### ${next++}. First Test & Kill Criteria\n`;
+      out += firstTest.map((t) => `- ${t}`).join('\n') + '\n\n';
     }
     out += `---\n*Generated by [brainstorm2idea](https://github.com/Ahmed-3M/brainstorm2idea) v${VERSION}*\n`;
     return out;
@@ -1723,6 +2119,220 @@ function judgmentScaffold(template) {
   }
   return md;
 }
+
+// Demo / First test scaffold shared by init and dump: the observable "done
+// when" line and the cheapest kill-or-keep check. Both are TODO placeholders,
+// so they never make check fail — only Goal/flows/Out of scope TODOs do.
+const demoScaffold = '## Demo\n- TODO: Done when: <what you can see or run when the prototype works>\n\n## First test\n- TODO: Test: <cheapest check of the riskiest assumption>. Kill if: <result that ends the idea>';
+
+// ---------------------------------------------------------------------------
+// dump heuristics: classify a de-noised transcript into draft sections.
+// All deterministic regex/heuristics — no dependencies, no network, no LLM.
+// ---------------------------------------------------------------------------
+
+// Leading conversational filler, stripped from the FRONT of each line and each
+// sentence rather than dropping them — otherwise a single-line dump starting
+// with "Um," loses the entire idea.
+const FILLER_PREFIX = /^(?:(?:um|uh|er|like|you know|i mean|so|basically|actually|honestly|literally|hey|hi|hello|well|okay|ok|right|sure|yeah|yep|nope)\b[\s,:-]*)+/i;
+
+// Deferral language parks a sentence in ## Out of scope.
+const MAYBE = /\bmaybe\b/i;
+const DEFERRAL_MARKERS = [
+  MAYBE,
+  /\beventually\b/i,
+  /\bsomeday\b/i,
+  /\blater\b/i,
+  /\bv2\b/i,
+  /\bwould be (?:cool|nice|great)\b/i,
+  /\bnice to have\b/i,
+  /\bnot needed\b/i,
+  /\bcould also\b/i,
+  /\bdown the road\b/i,
+  /\bin the future\b/i,
+];
+
+// Want language pulls a sentence into ## Goal.
+const WANT_MARKERS = [
+  /\bI want\b/i,
+  /\bI need\b/i,
+  /\bjust want\b/i,
+  /\bI wish\b/i,
+  /\bit should\b/i,
+  /\bso I can\b/i,
+  /\blets me\b/i,
+  /\bwould let\b/i,
+  /\bone page that\b/i,
+  /\ba tool that\b/i,
+  /\ban app that\b/i,
+];
+
+// "Maybe" rescue: when "maybe" is the ONLY deferral marker, it often hedges a
+// feature rather than deferring it. The sentence is not deferred when it also
+// wants something, or when it matches "maybe + it/this/that + present-tense
+// verb" ("Maybe it pulls GitHub stars and npm weekly downloads" proposes the
+// core mechanism; "maybe it could suggest..." stays deferred — "could" is not
+// present tense).
+const HEDGED_FEATURE = /\bmaybe\s+(?:it|this|that)\s+(?:\w+\s+){0,2}\w+s\b/i;
+
+// Template guess when --template is absent: the keyword mentioned earliest in
+// the de-noised text wins (word-bounded), so "a CLI that also renders a web
+// dashboard" guesses cli. Bare everyday words misfire, so the map uses
+// phrases: "rest api", "web page", "npm package", "node module", "browser
+// extension". "one page that" counts as web.
+const TEMPLATE_GUESS_KEYWORDS = [
+  { template: 'web', keywords: ['dashboard', 'web app', 'website', 'web page', 'landing page', 'browser', 'frontend', 'browser extension', 'chrome extension', 'one page that', 'just web', 'web only', 'web-only', 'web version', 'on the web', 'for the web'] },
+  { template: 'cli', keywords: ['cli', 'command line', 'command-line', 'terminal'] },
+  { template: 'api', keywords: ['api', 'endpoint', 'rest api', 'http server'] },
+  { template: 'worker', keywords: ['bot', 'cron', 'scheduled', 'daily job', 'background job', 'worker', 'watcher'] },
+  { template: 'library', keywords: ['library', 'npm package', 'python package', 'sdk', 'node module'] },
+];
+
+const guessTemplate = (denoised) => {
+  let best = null;
+  for (const { template, keywords } of TEMPLATE_GUESS_KEYWORDS) {
+    for (const keyword of keywords) {
+      const m = new RegExp(`\\b${keyword}\\b`, 'i').exec(denoised);
+      if (m && (best === null || m.index < best.index)) best = { template, keyword, index: m.index };
+    }
+  }
+  return best;
+};
+
+// A sentence ends at . ! ? followed by whitespace or end of line; a newline
+// ends a sentence too. The punctuation stays attached to the sentence it ends.
+const splitSentences = (text) => {
+  const sentences = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    for (const piece of line.split(/(?<=[.!?])\s+/)) {
+      const trimmed = piece.trim();
+      if (trimmed) sentences.push(trimmed);
+    }
+  }
+  return sentences;
+};
+
+const stripFiller = (s) => String(s || '').replace(FILLER_PREFIX, '').trim();
+const dropTrailingPeriod = (s) => String(s || '').replace(/\.$/, '');
+
+const isDeferredSentence = (sentence) => {
+  const hits = DEFERRAL_MARKERS.filter((re) => re.test(sentence));
+  if (hits.length === 0) return false;
+  // "Maybe" alone can hedge a want ("I just want a CLI, maybe with colors"):
+  // treat it as hedging, not deferring, when it is the only deferral marker
+  // and the sentence wants something (or is a maybe-it-pulls hedged feature).
+  if (hits.length === 1 && hits[0] === MAYBE) {
+    if (WANT_MARKERS.some((re) => re.test(sentence)) || HEDGED_FEATURE.test(sentence)) return false;
+  }
+  return true;
+};
+
+const isWantSentence = (sentence) =>
+  WANT_MARKERS.some((re) => re.test(sentence)) || HEDGED_FEATURE.test(sentence);
+
+// Scope creep is quarantined: a rabbit-hole sentence goes to ## Out of scope,
+// scrubbed the way the scorer scrubs active scope (sample data and "no"
+// mentions do not name a rabbit hole).
+const isRabbitHoleSentence = (sentence) =>
+  RABBIT_HOLES.some((rh) => rh.pattern.test(scrubScope(sentence)));
+
+// Hard-wrapped transcripts: join each paragraph's consecutive non-blank lines
+// with a single space before splitting sentences. A blank line, or a line that
+// starts a list item, stays a boundary. ## Source keeps the original line
+// breaks; only sentence extraction reflows.
+const LIST_ITEM_PREFIX = /^(?:[-*+]|\d+[.)])\s+/;
+
+const joinWrappedLines = (lines) => {
+  const out = [];
+  let buf = '';
+  const flush = () => {
+    if (buf) {
+      out.push(buf);
+      buf = '';
+    }
+  };
+  for (const line of lines) {
+    if (!line) {
+      flush();
+      out.push('');
+    } else if (LIST_ITEM_PREFIX.test(line)) {
+      // A list item starts a new buffer, so the lines that wrap it join it.
+      flush();
+      buf = line;
+    } else {
+      buf = buf ? `${buf} ${line}` : line;
+    }
+  }
+  flush();
+  return out;
+};
+
+// A list-item line is its own boundary, so its marker ("1. ", "- ") is
+// formatting, not sentence text.
+const stripListMarker = (s) => String(s || '').replace(LIST_ITEM_PREFIX, '').trim();
+
+// Clause breaks that may precede a want marker: the preamble before the want
+// ("I have like eight repos … and honestly I just want …") is context, not the
+// goal. Only a break that ENDS before the marker starts counts, so a " so "
+// break never eats its own "so I can" want marker.
+const CLAUSE_BREAKS = /(?:,\s|;\s|\s(?:and|but|so)\s)/gi;
+
+const trimGoalClause = (sentence) => {
+  let markerStart = -1;
+  for (const re of [...WANT_MARKERS, HEDGED_FEATURE]) {
+    const m = re.exec(sentence);
+    if (m && (markerStart === -1 || m.index < markerStart)) markerStart = m.index;
+  }
+  if (markerStart <= 0) return sentence;
+  let cut = -1;
+  let m;
+  while ((m = CLAUSE_BREAKS.exec(sentence)) !== null) {
+    if (m.index + m[0].length <= markerStart) cut = m.index + m[0].length;
+  }
+  return cut < 0 ? sentence : sentence.slice(cut).trim();
+};
+
+// Leading connectives, stripped from Goal and Out of scope bullets
+// ("And eventually…" -> "Eventually…"), capitalising the new first letter.
+const CONNECTIVE_PREFIX = /^(?:and|but|so|also|plus|then)\b[\s,:-]*/i;
+
+// After a clause trim the remainder can still start with a connective or
+// filler ("and honestly I just want…"): strip both, repeatedly.
+const stripFront = (s) => {
+  let out = String(s || '').trim();
+  for (;;) {
+    const next = out.replace(CONNECTIVE_PREFIX, '').replace(FILLER_PREFIX, '').trim();
+    if (next === out) return out;
+    out = next;
+  }
+};
+
+const capitalizeFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+// Goal bullet text: drop the preamble clause, strip connectives and filler
+// again, then a leading "Maybe " (a hedged feature reads as a statement:
+// "Maybe it pulls…" -> "It pulls…").
+const goalText = (sentence) => {
+  const trimmed = stripFront(trimGoalClause(sentence));
+  const text = trimmed.replace(/^maybe\b[\s,:-]*/i, '').trim() || trimmed;
+  return text === sentence ? text : capitalizeFirst(text);
+};
+
+// Out of scope bullet text: strip a leading connective, capitalise.
+const oosText = (sentence) => {
+  const stripped = stripFront(sentence);
+  return stripped === sentence ? stripped : capitalizeFirst(stripped);
+};
+
+// distilled: the Goal text with a leading "I (just|really)? (want|need)( to)? "
+// removed and the first letter capitalised; the un-stripped text is kept when
+// that would leave under 10 characters.
+const WANT_LEAD = /^i\s+(?:(?:just|really)\s+)?(?:want|need)(?:\s+to)?\s+/i;
+
+const distilledFromGoal = (goal) => {
+  const stripped = goal.replace(WANT_LEAD, '');
+  if (stripped === goal || [...stripped].length < 10) return goal;
+  return capitalizeFirst(stripped);
+};
 
 export function cmdDump(args) {
   const isJson = args.includes('--json');
@@ -1770,17 +2380,24 @@ export function cmdDump(args) {
   }
 
   // De-noise: strip leading conversational filler and meta-commentary.
-  // The filler is removed from the FRONT of a line rather than dropping the
-  // whole line — otherwise a single-line dump starting with "Um," loses
-  // the entire idea.
-  const FILLER_PREFIX = /^(?:(?:um|uh|er|like|you know|i mean|so|basically|actually|honestly|literally|hey|hi|hello|well|okay|ok|right|sure|yeah|yep|nope)\b[\s,:-]*)+/i;
-
+  // Filler is stripped only where a sentence starts (first line of a
+  // paragraph, a list item, or a line after one ending in . ! ? :). This
+  // de-noised text is only the fallback for `distilled`; ## Source quotes
+  // the original lines.
   const lines = content.split(/\r?\n/);
   const kept = [];
+  let prevLine = '';
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
       kept.push(''); // preserve blank lines for paragraph structure
+      prevLine = '';
+      continue;
+    }
+    const startsSentence = !prevLine || /[.!?:]["')\]]*$/.test(prevLine) || LIST_ITEM_PREFIX.test(trimmed);
+    prevLine = trimmed;
+    if (!startsSentence) {
+      kept.push(trimmed);
       continue;
     }
     const stripped = trimmed.replace(FILLER_PREFIX, '').trim();
@@ -1789,16 +2406,72 @@ export function cmdDump(args) {
   }
 
   const denoised = kept.join('\n').trim();
+  // Hard-wrapped transcripts are reflowed per paragraph for sentence
+  // extraction; ## Source below keeps the original line breaks. The reflow
+  // reads the raw lines: stripping filler per line before joining would eat a
+  // mid-sentence word ("…features\nlike exports") wherever a wrap falls.
+  // Filler is stripped per sentence below instead.
+  const rawLines = lines.map((l) => l.trim());
+  const paragraphText = joinWrappedLines(rawLines).join('\n').trim();
 
-  // Extract a distilled one-liner (first meaningful sentence, capped at 200 chars)
-  const firstSentence = denoised
-    .split(/[.!?]\s+/)
-    .find((s) => s.trim().length > 10)
-    ?.trim() || denoised.slice(0, 100);
-  const distilled = [...quoteFrontmatterValue(firstSentence)].slice(0, 200).join('');
+  // Classify the sentences: deferrals and rabbit-hole sentences are
+  // quarantined into ## Out of scope (trailing period removed, leading
+  // connectives stripped), want sentences become ## Goal bullets (max 3, in
+  // order, preamble clause trimmed, "Maybe " dropped).
+  const sentences = splitSentences(paragraphText)
+    .map((s) => stripFiller(stripListMarker(s)))
+    .filter(Boolean);
+  const goalSentences = [];
+  const outOfScopeSentences = [];
+  for (const sentence of sentences) {
+    if (isDeferredSentence(sentence) || isRabbitHoleSentence(sentence)) {
+      outOfScopeSentences.push(oosText(dropTrailingPeriod(sentence)));
+    } else if (isWantSentence(sentence) && goalSentences.length < 3) {
+      goalSentences.push(goalText(sentence));
+    }
+  }
 
-  const chosenTemplate = template || 'none';
+  // distilled: the first want sentence's Goal text with its "I want " lead
+  // removed (capitalised), else the first substantive sentence.
+  const distilledSource = goalSentences[0]
+    ? distilledFromGoal(goalSentences[0])
+    : sentences.find((s) => s.length > 10) || sentences[0] || denoised.slice(0, 100);
+  const distilled = [...quoteFrontmatterValue(distilledSource)].slice(0, 200).join('');
+
+  // Template: an explicit --template wins; otherwise guess from the earliest
+  // keyword mention in the reflowed text, falling back to none.
+  let chosenTemplate = template;
+  let templateGuess = null;
+  if (!chosenTemplate) {
+    templateGuess = guessTemplate(paragraphText);
+    chosenTemplate = templateGuess ? templateGuess.template : 'none';
+  }
   const flowsHeader = chosenTemplate === 'library' ? '## Public API' : '## Core flows';
+
+  const goalSection = goalSentences.length > 0
+    ? goalSentences.map((s) => `- ${s}`).join('\n')
+    : '- TODO: Define the primary user problem and solution';
+  const outOfScopeSection = outOfScopeSentences.length > 0
+    ? outOfScopeSentences.map((s) => `- ${s}`).join('\n')
+    : '- TODO: Non-goals to exclude from prototype';
+  let risksSection = '- ASSUMPTION: Inferred from input dump; needs human confirmation';
+  if (templateGuess) {
+    risksSection += `\n- ASSUMPTION: template "${templateGuess.template}" guessed from "${templateGuess.keyword}"; change it if wrong`;
+  }
+  // Never lose input: the transcript rides along as a blockquote in
+  // ## Source. It is a section the parser keeps to itself — check, score,
+  // export and handoff read only their own headings, so it never counts as
+  // Notes and never reaches the rabbit-hole, trust or smell matchers.
+  // The quote keeps the original lines (only surrounding whitespace trimmed),
+  // never the filler-stripped ones: no line-start heuristic can tell a
+  // filler "like" from a wrapped "…exports:\nlike CSV", so none is applied.
+  const sourceText = rawLines.join('\n').trim();
+  const sourceQuote = sourceText
+    ? sourceText
+        .split('\n')
+        .map((l) => (l ? `> ${l}` : '>'))
+        .join('\n')
+    : '';
 
   const draft = `---
 schema: ${SCHEMA_VERSION}
@@ -1808,22 +2481,26 @@ distilled: "${distilled}"
 # Draft Prototype
 
 ## Goal
-- TODO: Define the primary user problem and solution
+${goalSection}
 
 ${flowsHeader}
 1. TODO: Smallest demoable flow (1-3 numbered items)
 
 ## Out of scope
-- TODO: Non-goals to exclude from prototype
+${outOfScopeSection}
+
+${demoScaffold}
 
 ## Risks & assumptions
-- ASSUMPTION: Inferred from input dump; needs human confirmation
+${risksSection}
 
 ## Notes
 - Source: ${inputPath || 'stdin'}
 - De-noised by b2i dump; fill in all TODO sections before running b2i check.
 
-${judgmentScaffold(chosenTemplate)}`;
+${judgmentScaffold(chosenTemplate)}
+## Source
+${sourceQuote}`;
 
   const output = draft.trimEnd() + '\n';
 
@@ -1840,6 +2517,7 @@ ${judgmentScaffold(chosenTemplate)}`;
     } else {
       console.log(`Brainstorm2idea dump — ${c.green('SUCCESS')}`);
       console.log(`  output: ${resolvedOut}`);
+      console.log(`  draft:  this is a TODO scaffold; b2i check fails until the TODOs are filled in`);
     }
   } else {
     process.stdout.write(output.endsWith('\n') ? output : output + '\n');
@@ -1866,7 +2544,7 @@ export function cmdInit(args) {
   }
 
   if (!name) {
-    const err = 'usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]';
+    const err = 'usage: b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]';
     if (isJson) console.log(JSON.stringify({ ok: false, error: err }, null, 2));
     else console.error(`Brainstorm2idea init — ${c.red('FAIL')}\n  ${err}`);
     return 1;
@@ -1890,7 +2568,7 @@ export function cmdInit(args) {
     else console.error(`Brainstorm2idea init — ${c.red('FAIL')}\n  ${err}`);
     return 1;
   }
-  const distilled = [...quoteFrontmatterValue(`${chosenTemplate} prototype for ${heading}`)].slice(0, 200).join('');
+  const distilled = [...quoteFrontmatterValue(`TODO: one-line pitch for ${heading}`)].slice(0, 200).join('');
   const briefPath = outputPath || resolve(process.cwd(), 'brief.md');
 
   const briefMd = `---
@@ -1909,6 +2587,8 @@ ${flowsHeader}
 ## Out of scope
 - TODO: Non-goals to exclude from the prototype milestone
 
+${demoScaffold}
+
 ## Risks & assumptions
 - ASSUMPTION: Inferred from project context; needs human confirmation
 
@@ -1917,24 +2597,27 @@ ${flowsHeader}
 
 ${judgmentScaffold(chosenTemplate)}`;
 
-  // Self-verify: never write a brief that would fail the tool's own check.
+  // Self-verify: the scaffold must stay schema-shaped. Failing check on TODO
+  // placeholders is the point of a draft; any other error refuses the write.
   const selfCheck = validateBrief(briefMd);
-  if (!selfCheck.ok) {
-    const err = `generated brief is invalid: ${selfCheck.errors.join('; ')}`;
+  const structuralErrors = selfCheck.errors.filter((e) => !PLACEHOLDER_ERROR.test(e));
+  if (structuralErrors.length > 0) {
+    const err = `generated brief is invalid: ${structuralErrors.join('; ')}`;
     if (isJson) console.log(JSON.stringify({ ok: false, error: err }, null, 2));
     else console.error(`Brainstorm2idea init — ${c.red('FAIL')}\n  ${err}`);
     return 1;
   }
 
   const resolvedOut = outputPath ? resolveBriefOutput(outputPath) : briefPath;
-  if (existsSync(resolvedOut)) {
-    const err = `brief already exists at ${resolvedOut}`;
-    if (isJson) console.log(JSON.stringify({ ok: false, error: err }, null, 2));
-    else console.error(`Brainstorm2idea init — ${c.red('FAIL')}\n  ${err}\n  Remove it first or use a different --output path.`);
+  // Same no-clobber contract as spark and dump: an existing brief is never
+  // overwritten unless --force says so, atomically (`wx`), with missing
+  // parent directories created first.
+  const clobber = writeBriefNoClobber(resolvedOut, briefMd.trimEnd() + '\n', args.includes('--force'));
+  if (clobber) {
+    if (isJson) console.log(JSON.stringify({ ok: false, error: clobber }, null, 2));
+    else console.error(`Brainstorm2idea init — ${c.red('FAIL')}\n  ${clobber}`);
     return 1;
   }
-
-  writeFileSync(resolvedOut, briefMd.trimEnd() + '\n', 'utf8');
 
   if (isJson) {
     console.log(JSON.stringify({ ok: true, path: resolvedOut, template: chosenTemplate }, null, 2));
@@ -1942,11 +2625,12 @@ ${judgmentScaffold(chosenTemplate)}`;
     console.log(`Brainstorm2idea init — ${c.green('SUCCESS')}`);
     console.log(`  brief:   ${resolvedOut}`);
     console.log(`  template: ${c.cyan(chosenTemplate)}`);
+    console.log(`  draft:   this is a TODO scaffold; b2i check fails until the TODOs are filled in`);
     console.log(`\nNext steps:`);
     console.log(`  1. Edit ${resolvedOut} to fill in the TODO sections`);
     console.log(`  2. b2i check ${resolvedOut}`);
     console.log(`  3. b2i score ${resolvedOut}`);
-    console.log(`  4. b2i handoff <dir>`);
+    console.log(`  4. (optional) b2i handoff ./${projectSlug(heading)}${resolvedOut === resolve(process.cwd(), 'brief.md') ? '' : ` --brief ${shellArg(outputPath)}`} — scaffold with idea2prototype (${I2P_URL}), or keep the brief`);
   }
 
   return 0;
@@ -2101,9 +2785,9 @@ function route(command, rest = []) {
       console.log(`  b2i spark [category] [--seed <id>] [--output <path>] [--force] [--json]`);
       console.log(`  b2i export [brief] [--format prompt|issues|prd|json] [--output <path>] [--json]`);
       console.log(`  b2i dump [file|-] [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]`);
-      console.log(`  b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--json]`);
+      console.log(`  b2i init <name> [--template web|api|cli|worker|library|none] [--output <path>] [--force] [--json]`);
       console.log(`  b2i handoff <dir> [--target i2p|raw] [--brief <path>] [--i2p <path>] [--dry-run] [--json]`);
-      console.log(`  b2i list [--json]`);
+      console.log(`  b2i list [dir] [--json]`);
       console.log(`  b2i version`);
       return 0;
     default:

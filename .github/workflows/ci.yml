@@ -106,7 +106,7 @@ jobs:
 
   i2p-contract:
     # Cross-repo contract guard: feeds REAL `b2i handoff` output into the
-    # PUBLISHED @ahmed-3m/idea2prototype (npx @latest — the exact default
+    # PUBLISHED @ahmed-3m/idea2prototype (npx @1, the current major — the exact default
     # users get). If i2p changes its CLI flags, exit codes, or stops writing
     # PROTOTYPE.md, this job fails here instead of in a user's terminal.
     runs-on: ubuntu-latest

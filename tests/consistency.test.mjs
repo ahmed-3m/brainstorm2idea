@@ -197,7 +197,7 @@ describe('Consistency Guards', () => {
   });
 
   test('CI exercises the handoff contract against the published idea2prototype', () => {
-    // b2i handoff drives `npx @ahmed-3m/idea2prototype@latest` — a package we
+    // b2i handoff drives `npx @ahmed-3m/idea2prototype@1` (I2P_PACKAGE) — a package we
     // do not control. The i2p-contract job must keep feeding real handoff
     // output into the published i2p so interface drift fails CI, not users.
     const ci = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');

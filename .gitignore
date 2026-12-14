@@ -6,3 +6,9 @@ coverage/
 .DS_Store
 Thumbs.db
 --json/
+
+# local tool state (agent worktrees, editor/agent caches)
+.claude/worktrees/
+.claude/settings.local.json
+.zcode/
+.playwright-mcp/

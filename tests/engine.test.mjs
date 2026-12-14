@@ -20,6 +20,9 @@ import {
   SCHEMA_VERSION,
   VERSION,
   SPARK_CATALOG,
+  projectSlug,
+  describeNextStep,
+  I2P_URL,
 } from '../skills/brainstorm2idea/scripts/brainstorm2idea.mjs';
 
 const B2I_CLI = resolve('bin/b2i.mjs');
@@ -3611,5 +3614,45 @@ distilled: Parse key=value log lines into plain objects
     assert.equal(dumpResult('A web-only tracker for my plants.').meta.template, 'web');
     assert.equal(dumpResult('Put my reading list on the web.').meta.template, 'web');
     assert.equal(dumpResult('I want a spider web counter.').meta.template, 'none', 'bare "web" guesses nothing');
+  });
+});
+
+describe('optional next step (idea2prototype is recommended, never required)', () => {
+  test('projectSlug makes a directory-safe slug', () => {
+    assert.equal(projectSlug('Plant Pulse!'), 'plant-pulse');
+    assert.equal(projectSlug('Café Résumé'), 'cafe-resume');
+    assert.equal(projectSlug('!!!'), 'prototype');
+  });
+
+  test('score recommends idea2prototype as optional, with the alternatives', () => {
+    const res = runB2i(['score', resolve(FIXTURES_DIR, 'valid-brief.md')]);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /next \(optional\): b2i handoff \.\/[a-z0-9-]+ --brief /);
+    assert.ok(res.stdout.includes(I2P_URL), 'links idea2prototype');
+    assert.match(res.stdout, /--target raw/);
+    assert.match(res.stdout, /keep the brief as is/);
+  });
+
+  test('template none recommends export, not handoff', () => {
+    const lines = describeNextStep(readFileSync(resolve(FIXTURES_DIR, 'none-template.md'), 'utf8'), 'x.md');
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /b2i export x\.md --format prd/);
+    assert.doesNotMatch(lines[0], /handoff/);
+  });
+
+  test('score --json output is unchanged (no next-step text)', () => {
+    const res = runB2i(['score', resolve(FIXTURES_DIR, 'valid-brief.md'), '--json']);
+    const json = JSON.parse(res.stdout);
+    assert.equal(json.ok, true);
+    assert.ok(!res.stdout.includes('next (optional)'));
+  });
+
+  test('host guides and SKILL.md present idea2prototype as optional and ask for efficiency recommendations', () => {
+    for (const f of ['skills/brainstorm2idea/SKILL.md', 'hosts/CLAUDE.md', 'hosts/AGENTS.md', 'commands/b2i.md']) {
+      const text = readFileSync(resolve(f), 'utf8');
+      assert.ok(text.includes(I2P_URL), `${f} links idea2prototype`);
+      assert.match(text, /never require/i, `${f} says the handoff is optional`);
+      assert.match(text, /efficiency recommendations/i, `${f} asks for efficiency recommendations`);
+    }
   });
 });

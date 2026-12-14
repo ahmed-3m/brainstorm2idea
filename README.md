@@ -46,7 +46,7 @@ In Claude Code, add this repo as a marketplace, then install the plugin (skill +
 
 Claude Code namespaces plugin commands, so the plugin's `/b2i` is `/brainstorm2idea:b2i` (likewise `:b2i-dump`, `:b2i-spark`, `:b2i-export`). The short names below are for the commands copied into `.claude/commands/` or another host.
 
-Load the `brainstorm2idea` skill or run a slash command. The agent asks 3–5 adaptive questions, drafts the brief, requests your approval, writes `brief.md`, checks and scores it, then offers handoff.
+Load the `brainstorm2idea` skill or run a slash command. The agent asks 3–5 adaptive questions, drafts the brief, requests your approval, writes `brief.md`, checks and scores it, and gives 2–3 concrete efficiency recommendations (reuse an existing tool, the smallest stack, the scope cut that saves the most, the fastest demo, the cheapest first test). It then recommends — never requires — a next step: scaffolding with [idea2prototype](https://github.com/ahmed-3m/idea2prototype), a zero-dependency `PROTOTYPE.md`, an export, or stopping at the brief. You choose.
 
 ```bash
 /b2i "A recipe box app that lets cooks save recipes with tags and search them offline"

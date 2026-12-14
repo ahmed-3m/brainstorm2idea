@@ -5,7 +5,7 @@ description: Turn a rough, fuzzy, or unformed idea into a linted prototype brief
 
 # Brainstorm2Idea — fuzzy ideas into linted prototype briefs
 
-`brainstorm2idea` (`b2i`) is the pre-stage of `idea2prototype` (`i2p`): it turns an unformed idea, chat dump, or voice transcript into a machine-lintable prototype brief (`b2i-brief@1`) through an adaptive dialogue, then hands off deterministically to `i2p new` (or custom consumers).
+`brainstorm2idea` (`b2i`) is the pre-stage of `idea2prototype` (`i2p`): it turns an unformed idea, chat dump, or voice transcript into a machine-lintable prototype brief (`b2i-brief@1`) through an adaptive dialogue, then recommends — never requires — a next step: scaffolding with [idea2prototype](https://github.com/ahmed-3m/idea2prototype) (`i2p new`), a zero-dependency `PROTOTYPE.md`, an export, or simply keeping the brief.
 
 ## The tool
 
@@ -59,6 +59,15 @@ Before drafting, resolve:
 6. The riskiest assumptions (`RISK:` / `ASSUMPTION:` lines).
 7. **Trust boundaries**, when scope merges, pushes, deploys or releases; holds a token, credential, secret or API key; runs tests, code or scripts; or involves an agent, webhook, CI workflow or payment. Answer four questions: (1) who acts, and with which credential; (2) what untrusted input reaches that actor; (3) what crosses a job/process boundary and is trusted on arrival; (4) who configures the tool, and can the thing being judged change that config. Spend at most 1 multiple-choice question on them (inside the 3–5 budget, hard cap 8); record the answers as `TRUST:` lines, or `ASSUMPTION:` lines when unconfirmed. Never park a safety control (sandbox, isolation, least privilege, secrets handling) in `## Out of scope` as if it were a feature: keep it, or write a `TRUST:` line saying how v0 is safe without it.
 
+### Efficiency Recommendations (always)
+Every session gives the user 2–3 concrete, prioritized one-line recommendations that make the project cheaper and faster to build, once alongside the draft brief and again (refreshed) after `b2i score`. Mark the single best one `(Recommended)`. Draw them from what the dialogue already established — never spend a question on them:
+- **Reuse before rebuild:** integrate, extend or fork the nearest tool from `## Alternatives` instead of rebuilding what it already does.
+- **Smallest stack:** the lightest `template` (or `none`) and fewest moving parts that still demo the core flow; say what heavier choice it avoids.
+- **Scope cut:** the one flow, integration or feature to park in `## Out of scope` that saves the most effort.
+- **Fastest demo path:** the shortest route to the `## Demo` "Done when" moment (mock data, local-only, single user).
+- **Cheapest first test:** how to run the `## First test` before writing most of the code (a script, a manual run, five users).
+Each line names a specific action and what it saves (e.g. "(Recommended) Wrap the GitHub CLI instead of calling the REST API — no auth flow to build"). Skip generic advice; if nothing concrete applies, give fewer lines.
+
 Flows that cannot be demoed belong in `## Out of scope`. If the idea is not software-prototype doable, say so honestly and offer to reshape or output `template: none` (brief-only mode).
 Non-software idea (physical, offline, event): write `template: none`, finish with check + score + `export --format prd` (or `--format json`) — `--format prompt` and `--format issues` refuse a non-software brief, and handoff will politely decline; do not force a software template. If your brief says the idea is physical but picks a software template, `check` warns (`physical idea:`).
 
@@ -82,7 +91,7 @@ When the user has no idea, asks what to build, or seeks inspiration ("I don't kn
 1. **Calibrate Preference:** If underspecified, ask (multiple-choice tool if available) to determine their interest area (`devtools`, `productivity`, `local-ai`, `automation`, `cli`, `web`) and desired form factor.
 2. **Match Curated Archetypes:** Query `b2i spark <category>` (or search the 40 built-in archetypes) and present 2–3 sharp prototype seeds.
 3. **Seed & Review:** When the user picks a concept, output or seed the brief via `b2i spark --seed <id> --output ./brief.md`, verify with `b2i check` and `b2i score`, and present for approval.
-4. **Handoff:** Chain directly into `b2i handoff <dir>`.
+4. **Next step (optional):** Follow the Fixed Tail below — recommend `b2i handoff ./<slug>` (idea2prototype) and let the user choose.
 
 ### Many Ideas at Once
 When the user is juggling several ideas, keep them all: write each as its own brief at `ideas/<slug>.md` (via `--output`, which creates the folder), compare them with `b2i list` (status, score and name per brief), and brief or hand off one idea at a time.
@@ -95,14 +104,18 @@ When the user wants to hand off the brief to an external AI agent, project board
 4. **Machine-Readable JSON (`--format json`):** Emits structured JSON with parsed sections (including `alternatives`, `invariants`, `trust`), 0–100 doability scoring, and the `judgment` verdicts.
 
 ### Fixed Tail & Skill Chaining
-1. Present the draft brief in chat for human approval.
+1. Present the draft brief in chat for human approval, followed by 2–3 Efficiency Recommendations.
 2. Once approved, write `./brief.md` and immediately execute `b2i check` and `b2i score`.
 3. If check fails, fix the named field, re-run, and output the verdict only.
 4. If score flags unmitigated rabbit holes (e.g. auth, billing, multi-tenancy in core flows), surface a 1-line advisory note suggesting to move them to `## Out of scope`.
-5. Ask if the user wants to hand off, into a fresh subdirectory named after the project (`./<slug>`), never `.`: i2p only scaffolds into a new or empty directory, and handoff refuses a non-empty one and suggests `./<slug>`.
-   - `b2i handoff ./<slug>` (scaffolds via `idea2prototype`, full Node/TS/web/cli/worker stack)
-   - `b2i handoff <dir> --target raw` (scaffolds standalone `PROTOTYPE.md` with zero dependencies for Python, Go, Rust, or custom workflows)
-6. Once handoff succeeds, immediately read `<dir>/AGENTS.md` (or `<dir>/CLAUDE.md` / `<dir>/PROTOTYPE.md`) so the user can continue straight into the build loop without repeating context.
+5. Give the refreshed Efficiency Recommendations (2–3 lines, one `(Recommended)`).
+6. **Recommend a next step — the user decides.** Once check passes, recommend [idea2prototype](https://github.com/ahmed-3m/idea2prototype) (`i2p`) in one or two lines: it turns this brief into a runnable project scaffold with `PROTOTYPE.md` and `AGENTS.md`, so the coding agent starts building the core flows without re-explaining the idea. It is a recommendation, never a requirement: offer the options (multiple-choice tool if available) and do only what the user picks:
+   - `(Recommended)` `b2i handoff ./<slug>` — scaffold via idea2prototype (Node/TS `web | api | cli | worker | library`)
+   - `b2i handoff ./<slug> --target raw` — standalone `PROTOTYPE.md`, zero dependencies (Python, Go, Rust, custom stacks)
+   - `b2i export --format prompt|issues|prd` — take the brief to another agent, board or doc
+   - Stop here — the linted brief is the deliverable
+   For `template: none`, skip handoff and recommend `export --format prd`. Use a fresh subdirectory named after the project (`./<slug>`), never `.`: i2p only scaffolds into a new or empty directory, and handoff refuses a non-empty one and suggests `./<slug>`.
+7. If the user hands off and it succeeds, immediately read `<dir>/AGENTS.md` (or `<dir>/CLAUDE.md` / `<dir>/PROTOTYPE.md`) so the user can continue straight into the build loop without repeating context.
 
 ---
 

@@ -922,8 +922,31 @@ export function cmdScore(args) {
     for (const tip of result.tips) {
       console.log(`  ${tip}`);
     }
+    for (const line of describeNextStep(content, briefPath)) console.log(`  ${line}`);
   }
   return 0;
+}
+
+export const I2P_URL = 'https://github.com/ahmed-3m/idea2prototype';
+
+/** Directory-safe slug from a brief name ('Plant Pulse!' → 'plant-pulse'). */
+export function projectSlug(name) {
+  return String(name ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+}
+
+/** Optional next step after a passing score: a recommendation, never a requirement. */
+export function describeNextStep(content, briefPath) {
+  const meta = validateBrief(content).meta;
+  const briefFlag = briefPath && briefPath !== '-' && resolve(process.cwd(), briefPath) !== resolve(process.cwd(), 'brief.md')
+    ? ` --brief ${briefPath}` : '';
+  if (meta.template === 'none') {
+    return [`${c.cyan('next (optional):')} b2i export${briefPath && briefPath !== '-' ? ` ${briefPath}` : ''} --format prd — or keep the brief as is.`];
+  }
+  return [
+    `${c.cyan('next (optional):')} b2i handoff ./${projectSlug(meta.name)}${briefFlag} — scaffold with idea2prototype (${I2P_URL})`,
+    `  ${c.dim('or --target raw (zero-dep PROTOTYPE.md), b2i export, or keep the brief as is.')}`,
+  ];
 }
 
 // One line naming what a doability number does not cover; '' when nothing is open.
@@ -1462,8 +1485,7 @@ export function cmdHandoff(args) {
   const peek = validateBrief(briefContent).meta;
   const i2pDir = resolve(process.cwd(), dir);
   if (targetMode === 'i2p' && peek.template !== 'none' && !process.env.B2I_HANDOFF_CMD && nonEmptyDir(i2pDir)) {
-    const base = String(peek.name).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+    const base = projectSlug(peek.name);
     let slug = base;
     for (let n = 2; resolve(process.cwd(), slug) === i2pDir || nonEmptyDir(resolve(process.cwd(), slug)); n++) slug = `${base}-${n}`;
     const err = `"${dir}" is not empty and idea2prototype only scaffolds into a new or empty directory — run: b2i handoff ./${slug}`;
@@ -2519,7 +2541,7 @@ ${judgmentScaffold(chosenTemplate)}`;
     console.log(`  1. Edit ${resolvedOut} to fill in the TODO sections`);
     console.log(`  2. b2i check ${resolvedOut}`);
     console.log(`  3. b2i score ${resolvedOut}`);
-    console.log(`  4. b2i handoff <dir>`);
+    console.log(`  4. (optional) b2i handoff ./${projectSlug(heading)}${resolvedOut === resolve(process.cwd(), 'brief.md') ? '' : ` --brief ${outputPath}`} — scaffold with idea2prototype (${I2P_URL}), or keep the brief`);
   }
 
   return 0;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- `b2i score` ends with one `Next:` line naming the single most efficient move for the brief, with the exact command when there is one. The order is: fix check errors (`b2i check <path>`), cut the first unacknowledged rabbit hole (with its mock-first fix), keep a scoped-out safety control or add `TRUST:` lines, split a two-product brief, switch a physical idea to `template: none`, reach grade B (the first 💡 tip), export a `template: none` brief as a PRD (`b2i export <path> --format prd`), and only then hand off to [idea2prototype](https://github.com/ahmed-3m/idea2prototype) (`b2i handoff ./<slug>`, plus `--brief <path>` when the brief is not `./brief.md`). Missing `## Alternatives` never blocks the handoff nudge, so spark seeds get it too. `score --json` adds `next: { kind, text, command }`; every existing key is kept. `recommendNext(result, briefPath)`, `briefSlug(name)` and `I2P_REPO_URL` are exported; handoff's `./<slug>` suggestion now uses `briefSlug`.
+- SKILL.md gains a **Recommendation Duty**: every choice leads with one `(Recommended)` option and a one-line why, picked for the cheapest path to a working prototype (reuse before build, cut the costliest piece, smallest stack, first test before more flows), at most 3 at a time, and the agent relays each score's `Next:` line. Fixed Tail step 5 now recommends idea2prototype by name and link once the idea is clear (i2p option first, `(Recommended)`), suggests installing its skill for the build phase, and holds the handoff while `Next:` names a blocker. The `/b2i`, `/b2i-dump` and `/b2i-spark` commands, `hosts/AGENTS.md`, `hosts/CLAUDE.md` and the README say the same.
+
 ## [v0.6.0] — 2026-12-14
 
 This is the first release with everything merged since v0.5.1. Until now, plugin installs (from GitHub `main`) and `npx` (from npm 0.5.1) both reported `0.5.1` but behaved differently. From 0.6.0 they match again.

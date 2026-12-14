@@ -904,14 +904,16 @@ export function cmdScore(args) {
   }
 
   const result = scoreBrief(content);
+  const next = recommendNext(result, briefPath);
 
   if (isJson) {
-    console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({ ...result, next }, null, 2));
     return result.ok ? 0 : 1;
   } else {
     if (!result.ok) {
       console.error(`Brainstorm2idea score — ${c.red('INVALID')} (0/100)`);
       for (const err of result.notes.slice(0, 3)) console.error(`  ${c.red(err)}`);
+      console.error(`  ${c.cyan('Next:')} ${next.text}${next.command ? `\n        ${next.command}` : ''}`);
       return 1;
     }
     const colorFn = result.score >= 80 ? c.green : (result.score >= 70 ? c.yellow : c.red);
@@ -922,6 +924,7 @@ export function cmdScore(args) {
     for (const tip of result.tips) {
       console.log(`  ${tip}`);
     }
+    console.log(`  ${c.cyan('Next:')} ${next.text}${next.command ? `\n        ${next.command}` : ''}`);
   }
   return 0;
 }
@@ -933,6 +936,60 @@ function describeNotChecked(judgment) {
   else if (judgment.alternatives === 'thin') open.push('prior art (## Alternatives is thin)');
   if (judgment.trust === 'missing') open.push(`trust boundaries (${judgment.trustTriggers.join(', ')} in scope, no TRUST: lines)`);
   return open.length ? `Not checked: ${open.join(', ')}.` : '';
+}
+
+export const I2P_REPO_URL = 'https://github.com/ahmed-3m/idea2prototype';
+
+/** A project directory name from a brief name: lowercase ASCII words joined by '-'. */
+export function briefSlug(name) {
+  return String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+}
+
+/**
+ * The one most efficient next move for a scored brief: the cheapest change
+ * that removes the biggest build cost first, then the idea2prototype handoff
+ * once nothing blocks it. Returns { kind, text, command } (command may be null).
+ * kind: fix | cut | trust | split | template | improve | export | build.
+ */
+export function recommendNext(result, briefPath = './brief.md') {
+  const fromStdin = briefPath === '-';
+  const shown = fromStdin ? '<brief>' : briefPath;
+  const isDefault = !fromStdin && resolve(process.cwd(), briefPath) === resolve(process.cwd(), 'brief.md');
+  if (!result.ok) {
+    return { kind: 'fix', text: 'Fix the check errors first; a brief that fails check cannot be built.', command: `b2i check ${fromStdin ? '-' : shown}` };
+  }
+  const rh = result.categories.rabbitHoles;
+  const unacked = rh.detected.find((d) => !rh.acknowledged.includes(d.label));
+  if (unacked) {
+    return { kind: 'cut', text: `Cut ${unacked.label} from v0 (${unacked.fix}); it is the biggest build cost in this brief.`, command: null };
+  }
+  if (result.judgment.scopedOutSafety.length > 0) {
+    return { kind: 'trust', text: 'Keep the safety control you scoped out, or add a TRUST: line saying how v0 is safe without it.', command: null };
+  }
+  if (result.judgment.trust === 'missing') {
+    return { kind: 'trust', text: 'Add TRUST: lines (who acts, with which credential, on what untrusted input) before building.', command: null };
+  }
+  if (result.warnings.some((w) => w.startsWith('two-product smell: '))) {
+    return { kind: 'split', text: 'Build one product first: keep the half that works alone and park the other in ## Out of scope.', command: null };
+  }
+  if (result.warnings.some((w) => w.startsWith('physical idea: '))) {
+    return { kind: 'template', text: 'Switch to template: none; a physical idea needs a plan, not a software scaffold.', command: null };
+  }
+  if (result.score < 80) {
+    const tip = result.tips.find((t) => t.startsWith('💡'));
+    const why = tip ? tip.replace(/^💡\s*/, '') : 'cut scope until the remaining flows are demoable';
+    return { kind: 'improve', text: `Reach grade B (80+) first: ${why}`, command: null };
+  }
+  if (result.meta.template === 'none') {
+    return { kind: 'export', text: 'Non-software idea: share it as a one-page PRD instead of scaffolding code.', command: `b2i export ${fromStdin ? '-' : shown} --format prd` };
+  }
+  const brief = isDefault ? '' : ` --brief ${shown}`;
+  return {
+    kind: 'build',
+    text: `Clear enough to build. Hand it to idea2prototype, which scaffolds the ${result.meta.template} project and merges this brief into PROTOTYPE.md (${I2P_REPO_URL}).`,
+    command: `b2i handoff ./${briefSlug(result.meta.name)}${brief}`,
+  };
 }
 
 // A markdown file is a brief only when its frontmatter names our schema
@@ -1462,8 +1519,7 @@ export function cmdHandoff(args) {
   const peek = validateBrief(briefContent).meta;
   const i2pDir = resolve(process.cwd(), dir);
   if (targetMode === 'i2p' && peek.template !== 'none' && !process.env.B2I_HANDOFF_CMD && nonEmptyDir(i2pDir)) {
-    const base = String(peek.name).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
+    const base = briefSlug(peek.name);
     let slug = base;
     for (let n = 2; resolve(process.cwd(), slug) === i2pDir || nonEmptyDir(resolve(process.cwd(), slug)); n++) slug = `${base}-${n}`;
     const err = `"${dir}" is not empty and idea2prototype only scaffolds into a new or empty directory — run: b2i handoff ./${slug}`;

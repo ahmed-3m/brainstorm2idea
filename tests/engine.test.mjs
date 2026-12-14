@@ -3613,3 +3613,62 @@ distilled: Parse key=value log lines into plain objects
     assert.equal(dumpResult('I want a spider web counter.').meta.template, 'none', 'bare "web" guesses nothing');
   });
 });
+
+import { recommendNext, briefSlug, I2P_REPO_URL } from '../skills/brainstorm2idea/scripts/brainstorm2idea.mjs';
+import { generateBriefFromSpark } from '../skills/brainstorm2idea/scripts/sparks.mjs';
+
+describe('30. score recommends the most efficient next move', () => {
+  const VALID = readFileSync(join(FIXTURES_DIR, 'valid-brief.md'), 'utf8');
+
+  test('a ready brief recommends idea2prototype with the exact handoff command', () => {
+    const next = recommendNext(scoreBrief(VALID));
+    assert.equal(next.kind, 'build');
+    assert.ok(next.text.includes('idea2prototype') && next.text.includes(I2P_REPO_URL), next.text);
+    assert.equal(next.command, 'b2i handoff ./recipe-box');
+  });
+
+  test('CLI prints the Next line and --json carries it; a non-default path adds --brief', () => {
+    const path = join(FIXTURES_DIR, 'valid-brief.md');
+    const res = runB2i(['score', path]);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /Next: Clear enough to build\. Hand it to idea2prototype/);
+    assert.ok(res.stdout.includes(`b2i handoff ./recipe-box --brief ${path}`), res.stdout);
+    const json = JSON.parse(runB2i(['score', path, '--json']).stdout);
+    assert.equal(json.next.kind, 'build');
+    assert.ok('tips' in json && 'judgment' in json, 'existing keys are kept');
+  });
+
+  test('a template: none brief points to a PRD export, never to idea2prototype', () => {
+    const md = VALID.replace('template: web', 'template: none');
+    const next = recommendNext(scoreBrief(md), 'ideas/cafe.md');
+    assert.equal(next.kind, 'export');
+    assert.equal(next.command, 'b2i export ideas/cafe.md --format prd');
+    assert.ok(!next.text.includes('idea2prototype'));
+  });
+
+  test('an invalid brief recommends fixing check errors first', () => {
+    const res = runB2i(['score', join(FIXTURES_DIR, 'fail-no-flows.md')]);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /Next: Fix the check errors first/);
+    assert.doesNotMatch(res.all, /idea2prototype/);
+  });
+
+  test('blockers come before the handoff: uncut rabbit hole, then missing TRUST:', () => {
+    const holed = VALID.replace(/(2\. Search recipes[^\n]*\n)/, '$1' + '3. Checkout: cooks pay with Stripe to unlock premium recipes\n');
+    const cut = recommendNext(scoreBrief(holed));
+    assert.equal(cut.kind, 'cut');
+    assert.match(cut.text, /Cut Payment gateway from v0 \(stub checkout/);
+    const devloop = recommendNext(scoreBrief(readFileSync(join(FIXTURES_DIR, 'devloop-brief.md'), 'utf8')));
+    assert.equal(devloop.kind, 'trust');
+  });
+
+  test('a spark seed (no ## Alternatives) still gets the handoff nudge', () => {
+    const seed = SPARK_CATALOG.find((s) => s.template !== 'none' && recommendNext(scoreBrief(generateBriefFromSpark(s))).kind === 'build');
+    assert.ok(seed, 'at least one seed is ready to hand off');
+  });
+
+  test('briefSlug matches the handoff directory suggestion', () => {
+    assert.equal(briefSlug('Café Menu Board!'), 'cafe-menu-board');
+    assert.equal(briefSlug('!!!'), 'prototype');
+  });
+});

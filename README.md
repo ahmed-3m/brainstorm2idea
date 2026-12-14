@@ -147,6 +147,15 @@ distilled: Recipe box that lets cooks save recipes with tags and search them off
 
 The number is labeled **Doability** because it measures shape, not judgment. When a brief has no or thin `## Alternatives`, or its scope crosses a trust boundary (merge/deploy, credentials, runs code, agent, webhook, CI, payment) with no `TRUST:` line, `score` adds one line saying so, e.g. `Not checked: prior art (no ## Alternatives), trust boundaries (merge/deploy, runs code in scope, no TRUST: lines).` It prints nothing extra when both are satisfied or don't apply. `--json` carries the same verdicts as an additive `judgment` object: `alternatives` (`ok` | `thin` | `missing`), `trust` (`n/a` | `ok` | `missing`), `trustTriggers`, and `scopedOutSafety`.
 
+Every score ends with one `Next:` line: the single most efficient move for that brief. Blockers come first (check errors, an uncut rabbit hole, missing `TRUST:` lines, a two-product brief, a grade below B). A `template: none` brief points to `export --format prd`. When nothing blocks, it recommends building with [idea2prototype](https://github.com/ahmed-3m/idea2prototype) and prints the exact command:
+
+```text
+  Next: Clear enough to build. Hand it to idea2prototype, which scaffolds the web project and merges this brief into PROTOTYPE.md (https://github.com/ahmed-3m/idea2prototype).
+        b2i handoff ./recipe-box
+```
+
+`--json` adds the same as `next: { kind, text, command }`, and `recommendNext(scoreBrief(md), path)` is exported. The agent skill follows the same rule in chat: every choice leads with one `(Recommended)` option picked for the cheapest path to a working prototype.
+
 ## Programmatic API
 
 ```js

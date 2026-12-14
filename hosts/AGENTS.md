@@ -21,6 +21,7 @@ You have `brainstorm2idea` (`b2i`) available — a zero-dependency ideation-to-b
 1. Start with fuzzy input. Ask 3–5 adaptive questions to identify the template (`web|api|cli|worker|library|none`), 1–3 core flows, and out-of-scope non-goals.
 2. Inferred details become `ASSUMPTION:` bullets in `## Risks & assumptions`. Name the 2–3 nearest existing tools in `## Alternatives` (`- <Name>: <what it does>. Differs by: <how this differs>`); if nothing differs, say so and reframe. When scope merges, deploys, holds credentials, runs code, or involves an agent, webhook, CI or payment, add `TRUST:` lines saying who acts with which credential on what untrusted input; never scope out a safety control such as sandboxing.
 3. Present draft brief for explicit human approval before touching disk.
-4. On approval, write `brief.md` and run `npx @ahmed-3m/brainstorm2idea check`.
-5. Run `npx @ahmed-3m/brainstorm2idea handoff ./<slug>` to scaffold directly into `idea2prototype`.
+   At every choice, lead with one `(Recommended)` option and a one-line why, picked for the cheapest path to a working prototype: reuse an existing tool before building, cut rabbit holes, use the smallest stack, run the first test before adding flows.
+4. On approval, write `brief.md` and run `npx @ahmed-3m/brainstorm2idea check`, then `score`; relay its `Next:` line and fix what it names first.
+5. When `Next:` names a handoff, tell the user the idea is clear enough to build and recommend [idea2prototype](https://github.com/ahmed-3m/idea2prototype) as the next step; on their go-ahead run `npx @ahmed-3m/brainstorm2idea handoff ./<slug>` to scaffold directly into it.
 6. Read the file the handoff output names (`<slug>/AGENTS.md` when the template ships one, else `<slug>/PROTOTYPE.md`) and proceed to building Core Flow 1.

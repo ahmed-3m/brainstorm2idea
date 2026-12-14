@@ -88,7 +88,8 @@ npx @ahmed-3m/brainstorm2idea spark --seed env-diff --output ./brief.md
 npx @ahmed-3m/brainstorm2idea export brief.md --format prompt
 npx @ahmed-3m/brainstorm2idea export brief.md --format prd --output PRD.md
 
-# Hand off: merge brief into a scaffolded workspace; the brief moves to <dir>/brief.md (the output names its final path)
+# Hand off: merge brief into a scaffolded workspace; the brief usually moves to <dir>/brief.md,
+# but stays at its source path if <dir>/brief.md already exists or the copy fails (the output names its final path)
 npx @ahmed-3m/brainstorm2idea handoff my-app                  # via idea2prototype
 npx @ahmed-3m/brainstorm2idea handoff my-app --target raw     # zero-dep markdown workspace (Python, Go, Rust…)
 ```

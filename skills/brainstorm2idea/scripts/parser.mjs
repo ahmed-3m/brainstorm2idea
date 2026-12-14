@@ -150,28 +150,55 @@ export function extractListItems(text) {
  * lines, so a list indented as a whole (under a quote or a parent bullet)
  * still works. An optional `marker` (e.g. a bullet-only or numbered-only
  * pattern) restricts which top-level lines are items, mirroring how
- * `sectionItems` reads Goal, flows and Out of scope.
+ * `sectionItems` reads Goal, flows and Out of scope. `withNotes` appends each
+ * sub-note to its parent item instead of dropping it (export keeps context).
  */
-export function extractTopLevelListItems(text, marker) {
+export function extractTopLevelListItems(text, marker, { withNotes = false } = {}) {
   if (!text) return [];
   const rows = [];
+  let top = Infinity;
+  // Fenced example text is kept in the section for consumers that render it,
+  // but its list lines are never items (same fence rules as parseSections).
+  let fence = null;
   for (const line of String(text).split(/\r?\n/)) {
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const [, fm, rest] = fenceMatch;
+      if (!fence) fence = fm;
+      else if (fm[0] === fence[0] && fm.length >= fence.length && /^[ \t]*$/.test(rest)) fence = null;
+      continue;
+    }
+    if (fence) continue;
     const body = line.trimStart();
     const indent = line.length - body.length;
-    if (LIST_MARKER.test(body)) rows.push({ body, indent });
+    if (!LIST_MARKER.test(body)) continue;
+    rows.push({ body, indent });
+    // An empty marker ("- ") never sets the top level, or it would demote the
+    // real items to sub-notes. Track the minimum in the loop: spreading a huge
+    // array into Math.min overflows the call stack.
+    if (body.replace(LIST_MARKER, '').trim() && indent < top) top = indent;
   }
-  if (rows.length === 0) return [];
-  const top = Math.min(...rows.map((r) => r.indent));
+  if (top === Infinity) return [];
   const items = [];
+  let lastKept = false;
   for (const { body, indent } of rows) {
     // Deeper-indented bullets and numbered lines are sub-notes of the item
-    // above them: ignored by counting, never errors.
-    if (indent > top) continue;
+    // above them: ignored by counting, never errors. With `withNotes` (for
+    // export) they ride along on their parent as "(note: …)".
+    if (indent > top) {
+      const note = body.replace(LIST_MARKER, '').trim();
+      if (withNotes && lastKept && note) items[items.length - 1] += ` (note: ${note})`;
+      continue;
+    }
     // With a marker, only that kind of top-level line is an item (Goal
     // bullets, flow numbers); the other kind stays non-content, as before.
+    lastKept = false;
     if (marker && !marker.test(body)) continue;
     const item = body.replace(marker || LIST_MARKER, '').trim();
-    if (item) items.push(item);
+    if (item) {
+      items.push(item);
+      lastKept = true;
+    }
   }
   return items;
 }

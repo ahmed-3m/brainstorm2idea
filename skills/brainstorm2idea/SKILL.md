@@ -94,7 +94,7 @@ When the user has no idea, asks what to build, or seeks inspiration ("I don't kn
 4. **Next step (optional):** Follow the Fixed Tail below — recommend `b2i handoff ./<slug>` (idea2prototype) and let the user choose.
 
 ### Many Ideas at Once
-When the user is juggling several ideas, keep them all: write each as its own brief at `ideas/<slug>.md` (via `--output`, which creates the folder), compare them with `b2i list` (status, score and name per brief), and brief or hand off one idea at a time.
+When the user is juggling several ideas, keep them all: write each as its own brief at `ideas/<slug>.md` (via `--output`, which creates the folder), compare them with `b2i list` (status, score and name per brief), and brief or hand off one idea at a time. `list` only shows candidates; once the user picks one, carry its path through the Fixed Tail: `b2i check ideas/<slug>.md`, `b2i score ideas/<slug>.md`, and `b2i handoff ./<slug> --brief ideas/<slug>.md`. Never fall back to `./brief.md`, which may hold a different idea.
 
 ### Export Protocol (`/b2i-export`)
 When the user wants to hand off the brief to an external AI agent, project board, or product documentation:
@@ -105,7 +105,7 @@ When the user wants to hand off the brief to an external AI agent, project board
 
 ### Fixed Tail & Skill Chaining
 1. Present the draft brief in chat for human approval, followed by 2–3 Efficiency Recommendations.
-2. Once approved, write `./brief.md` and immediately execute `b2i check` and `b2i score`.
+2. Once approved, write `./brief.md` (or the inbox path the user picked, e.g. `ideas/<slug>.md`) and immediately execute `b2i check <path>` and `b2i score <path>` on that same path; for a non-default path, hand off with `--brief <path>`.
 3. If check fails, fix the named field, re-run, and output the verdict only.
 4. If score flags unmitigated rabbit holes (e.g. auth, billing, multi-tenancy in core flows), surface a 1-line advisory note suggesting to move them to `## Out of scope`.
 5. Give the refreshed Efficiency Recommendations (2–3 lines, one `(Recommended)`).

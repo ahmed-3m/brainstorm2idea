@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, rmSync, copyFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, chmodSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { extractTopLevelListItems } from '../skills/brainstorm2idea/scripts/parser.mjs';
 import {
   parseFrontmatter,
   parseSections,
@@ -2303,7 +2306,10 @@ writeFileSync(join(dir, 'PROTOTYPE.md'), '# Prototype spec\\n\\n## Goal\\n-\\n\\
 `);
     const i2pBrief = join(TMP_DIR, 'occupied-brief-i2p.md');
     copyFileSync(join(FIXTURES_DIR, 'valid-brief.md'), i2pBrief);
-    const resI2p = runB2i(['handoff', i2pDir, '--brief', i2pBrief, '--json'], { B2I_HANDOFF_CMD: `node ${shim}` });
+    // A relative, space-free shim path with the sandbox as cwd: B2I_HANDOFF_CMD
+    // is split on spaces, so an absolute path under a checkout with a space in
+    // it would reach node truncated.
+    const resI2p = runB2i(['handoff', i2pDir, '--brief', i2pBrief, '--json'], { B2I_HANDOFF_CMD: 'node scaffold-shim.mjs' }, null, TMP_DIR);
     assert.equal(resI2p.code, 0, resI2p.all);
     assert.ok(existsSync(i2pBrief), 'i2p: the source brief is left in place');
     assert.equal(readFileSync(join(i2pDir, 'brief.md'), 'utf8'), 'a pre-existing brief\n');
@@ -3694,5 +3700,117 @@ describe('next-step hints are copy-pasteable', () => {
     assert.match(res.stdout, /save this brief to ideas\/recipe-box\.md, then b2i handoff \.\/recipe-box --brief ideas\/recipe-box\.md/);
     const none = runB2i(['score', '-'], {}, readFileSync(resolve(FIXTURES_DIR, 'none-template.md'), 'utf8'));
     assert.match(none.stdout, /save this brief to ideas\/[a-z0-9-]+\.md, then b2i export ideas\/[a-z0-9-]+\.md --format prd/);
+  });
+});
+
+describe('PR #14 review fixes', () => {
+  const VALID = readFileSync(resolve(FIXTURES_DIR, 'valid-brief.md'), 'utf8').replace(/\r\n/g, '\n');
+  const sandbox = () => mkdtempSync(join(tmpdir(), 'b2i-review-'));
+
+  test('an empty "- " row does not demote the real items to sub-notes', () => {
+    assert.deepEqual(extractTopLevelListItems('- \n\n  - Save tagged recipes\n  - Search them'), ['Save tagged recipes', 'Search them']);
+    const brief = VALID.replace('## Goal\n- Save recipes with tags\n- Search and filter recipes offline', '## Goal\n- \n\n  - Save recipes with tags');
+    assert.equal(validateBrief(brief).ok, true, validateBrief(brief).errors.join('; '));
+  });
+
+  test('fenced example lines are never list items', () => {
+    const text = '  - Save recipes with tags\n\n```md\n- example\n```\n';
+    assert.deepEqual(extractTopLevelListItems(text), ['Save recipes with tags']);
+  });
+
+  test('a very long list does not overflow the stack', () => {
+    const text = Array.from({ length: 200000 }, (_, i) => `- cut ${i}`).join('\n');
+    assert.equal(extractTopLevelListItems(text).length, 200000);
+  });
+
+  test('content that starts with the word "Todo" is not a placeholder', () => {
+    const brief = VALID
+      .replace(/^distilled: .*$/m, 'distilled: Todo list for a team')
+      .replace('- Save recipes with tags', '- Todo items sync locally between tabs');
+    const res = validateBrief(brief);
+    assert.equal(res.ok, true, res.errors.join('; '));
+    const scaffold = VALID.replace('- Save recipes with tags', '- TODO: Define the primary user problem');
+    assert.equal(validateBrief(scaffold).ok, false, 'a TODO: scaffold item still fails check');
+  });
+
+  test('a rabbit hole only in a Goal sub-note costs nothing; at top level it still does', () => {
+    const base = scoreBrief(VALID).score;
+    const subNote = VALID.replace('- Save recipes with tags', '- Save recipes with tags\n  - Consider push notifications later');
+    assert.equal(scoreBrief(subNote).score, base);
+    const topLevel = VALID.replace('- Save recipes with tags', '- Send push notifications for new recipes');
+    assert.ok(scoreBrief(topLevel).score < base, 'top-level push notifications still deduct');
+  });
+
+  test('dump keeps a wrapped continuation word in ## Source and joins wrapped list items', () => {
+    const res = runB2i(['dump', '-'], {}, 'I want a tool that exports formats such as\nlike JSON exports and CSV.\n\n- I want a page that\n  lists my books.\n');
+    assert.equal(res.code, 0, res.all);
+    assert.match(res.stdout, /^> like JSON exports and CSV\.$/m, 'the wrapped "like" survives in ## Source');
+    assert.match(res.stdout, /^- I want a page that lists my books\.$/m, 'the wrapped list item is one Goal');
+  });
+
+  test('export attaches sub-notes to their parent instead of splitting them out', () => {
+    const json = JSON.parse(exportBrief(readFileSync(resolve(FIXTURES_DIR, 'pass-nested-subbullets.md'), 'utf8'), { format: 'json' }));
+    assert.equal(json.goals.length, 3);
+    assert.match(json.goals[0], /\(note: the header shows a running total\)$/);
+  });
+
+  test('a file where the output folder should be is reported as such, not as "pass --force"', () => {
+    const dir = sandbox();
+    writeFileSync(join(dir, 'ideas'), 'not a folder\n');
+    const res = runB2i(['init', 'Demo', '--output', 'ideas/demo.md'], {}, null, dir);
+    assert.equal(res.code, 1);
+    assert.match(res.all, /a file with that name is in the way/);
+    assert.doesNotMatch(res.all, /--force/);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('list skips entries that are not regular files and keeps backslashes in POSIX names', { skip: process.platform === 'win32' && 'POSIX-only file names and FIFOs' }, () => {
+    const dir = sandbox();
+    mkdirSync(join(dir, 'ideas'));
+    writeFileSync(join(dir, 'ideas', 'team\\notes.md'), VALID);
+    const fifo = spawnSync('mkfifo', [join(dir, 'ideas', 'pipe.md')]);
+    const res = runB2i(['list', '--json'], {}, null, dir);
+    assert.equal(res.code, 0, res.all);
+    const briefs = JSON.parse(res.stdout).briefs;
+    assert.deepEqual(briefs.map((b) => b.path), ['ideas/team\\notes.md'], fifo.error ? 'mkfifo missing' : 'FIFO skipped');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('handoff keeps the source when it changes mid-handoff, and copies the validated bytes', () => {
+    const dir = sandbox();
+    writeFileSync(join(dir, 'brief.md'), VALID);
+    // The scaffold step rewrites the source brief while handoff is running.
+    writeFileSync(join(dir, 'shim.mjs'), `import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+const d = resolve(process.cwd(), process.argv[2]);
+mkdirSync(d, { recursive: true });
+writeFileSync(join(d, 'PROTOTYPE.md'), '# Prototype spec\\n\\n## Goal\\n-\\n\\n## Core flows\\n1.\\n\\n## Out of scope\\n-\\n');
+appendFileSync(resolve(process.cwd(), 'brief.md'), '\\n- edited during handoff\\n');
+`);
+    const res = runB2i(['handoff', 'proj', '--json'], { B2I_HANDOFF_CMD: 'node shim.mjs' }, null, dir);
+    assert.equal(res.code, 0, res.all);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.briefOutcome, 'source-changed');
+    assert.equal(readFileSync(join(dir, 'proj', 'brief.md'), 'utf8'), VALID, 'the project gets the brief as validated');
+    assert.match(readFileSync(join(dir, 'brief.md'), 'utf8'), /edited during handoff/, 'the edited source is kept');
+    assert.deepEqual(readdirSync(join(dir, 'proj')).filter((n) => n.endsWith('.tmp')), [], 'no staging file is left');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('handoff says "copied" when the source cannot be removed', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs POSIX permissions as non-root' }, () => {
+    const dir = sandbox();
+    const inbox = join(dir, 'locked');
+    mkdirSync(inbox);
+    writeFileSync(join(inbox, 'b.md'), VALID);
+    chmodSync(inbox, 0o555);
+    try {
+      const res = runB2i(['handoff', 'proj', '--target', 'raw', '--brief', 'locked/b.md'], {}, null, dir);
+      assert.equal(res.code, 0, res.all);
+      assert.match(res.stdout, /copied; could not remove the source/);
+      assert.ok(existsSync(join(inbox, 'b.md')));
+    } finally {
+      chmodSync(inbox, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

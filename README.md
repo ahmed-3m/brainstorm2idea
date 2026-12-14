@@ -31,7 +31,7 @@ Brainstorm2idea score — Doability 85/100 (Grade B - GOOD)
 
 <img src="./assets/readme/workflow.svg" width="100%" alt="Pipeline: fuzzy idea → brief.md (schema b2i-brief@1) → check and score → handoff → running prototype via idea2prototype or a standalone workspace">
 
-The brief is a contract, not a conversation log. Every stage is a single deterministic command; after a successful handoff the brief moves into the project at `<dir>/brief.md` — it is never deleted, so it can be re-checked, re-scored and refined. Handoff validates templates against the live idea2prototype catalog when reachable, falling back to the shipped set offline.
+The brief is a contract, not a conversation log. Every stage is a single deterministic command; after a successful handoff the brief usually moves into the project at `<dir>/brief.md`, but it is never deleted: if `<dir>/brief.md` already exists, or the copy fails, the source stays where it was. Follow the `brief:` path the handoff output reports (`briefPath` in `--json`) to re-check, re-score and refine it. A template accepted only through the live catalog (newer than this release) may still fail the shipped `check` and `score` rules. Handoff validates templates against the live idea2prototype catalog when reachable, falling back to the shipped set offline.
 
 ## Quickstart
 
@@ -88,7 +88,7 @@ npx @ahmed-3m/brainstorm2idea spark --seed env-diff --output ./brief.md
 npx @ahmed-3m/brainstorm2idea export brief.md --format prompt
 npx @ahmed-3m/brainstorm2idea export brief.md --format prd --output PRD.md
 
-# Hand off: merge brief into a scaffolded workspace; the brief moves to <dir>/brief.md
+# Hand off: merge brief into a scaffolded workspace; the brief moves to <dir>/brief.md (the output names its final path)
 npx @ahmed-3m/brainstorm2idea handoff my-app                  # via idea2prototype
 npx @ahmed-3m/brainstorm2idea handoff my-app --target raw     # zero-dep markdown workspace (Python, Go, Rust…)
 ```

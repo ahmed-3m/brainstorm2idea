@@ -43,6 +43,7 @@ This is the first release with everything merged since v0.5.1. Until now, plugin
 - `handoff` destroyed the editable brief: after a successful handoff the source was unlinked and only the frontmatter-less `PROTOTYPE.md` remained, so the brief could no longer be checked, scored or refined. The brief is now MOVED into the project — a verbatim, byte-identical copy (frontmatter included) is written to `<dir>/brief.md` before the source is removed, for both targets. An existing `<dir>/brief.md` is never overwritten (the source stays where it is, the handoff still exits 0, and the output says so); a failed copy also leaves the source untouched. The success output replaces "(source brief moved)" with the real destination (`brief:   <dir>/brief.md (moved from ./brief.md)`), and the `--json` payload gains an additive `briefPath` field with the new location (or the untouched source path).
 
 ### Release review fixes
+- PR review round: `dump` strips filler only at sentence starts, so a hard-wrapped continuation word ("…such as\nlike JSON") survives in `## Source`, and a wrapped list item stays one Goal. Top-level list extraction skips fenced examples and empty `- ` rows and no longer overflows on huge lists. Only `TODO:` (or a bare `TODO`) is a placeholder, so "Todo list for a team" is real content. `score` scans only top-level Goal and flow items for rabbit holes, so a sub-note costs nothing. `export` attaches sub-notes to their parent item instead of listing them as items. `list` reads regular files only and keeps backslashes that are part of a POSIX file name. A file blocking the output folder is reported as such, not as "pass --force". `handoff` copies the exact bytes it validated, staged and hard-linked into place, so a failed write never leaves a partial `brief.md`. It keeps a source that changed mid-handoff or cannot be removed, and says so (`briefOutcome` in `--json`: `moved`, `copied`, `source-changed`, `exists`, `copy-failed`).
 - `handoff` runs `npx @ahmed-3m/idea2prototype@1` (exported `I2P_PACKAGE`) instead of `@latest`. You still get new 1.x templates without a b2i release, but a breaking i2p 2.0 can no longer silently break every handoff. The offline retry command names the same spec.
 - `handoff` no longer waits on the network for a brief it will refuse anyway. The live i2p template lookup (`npx … list --json`, up to the 45s timeout when cold or offline) now runs only when the brief is valid, or when its only errors are template-enum errors that a newer i2p might accept. A brief failing for any other reason, or `template: none`, returns right away.
 - After an i2p handoff, the next-step line names `<dir>/AGENTS.md` only when the scaffold wrote one, and otherwise names `<dir>/PROTOTYPE.md`. The cli template on i2p 1.3.0 ships no AGENTS.md.
@@ -182,7 +183,8 @@ This is the first release with everything merged since v0.5.1. Until now, plugin
 - `b2i list [--json]` — print schema version and supported templates.
 - Zero npm dependencies; pure Node.js (`node:fs`, `node:path`, `node:child_process`, `node:test`).
 
-[unreleased]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.5.1...HEAD
+[unreleased]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.5.1...v0.6.0
 [v0.5.1]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.4.3...v0.5.0
 [v0.4.3]: https://github.com/ahmed-3m/brainstorm2idea/compare/v0.4.2...v0.4.3

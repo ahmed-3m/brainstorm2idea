@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, statSync, readdirSync } from 'node:fs';
-import { resolve, join, basename, dirname, relative } from 'node:path';
+import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, realpathSync, statSync, readdirSync, linkSync, copyFileSync, constants as fsConstants } from 'node:fs';
+import { resolve, join, basename, dirname, relative, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter, parseSections, extractListItems, extractTopLevelListItems, quoteFrontmatterValue, sanitizeInlineText } from './parser.mjs';
@@ -130,7 +130,9 @@ const mocksTheCut = (bullet, activeScope) => {
 
 // A TODO scaffold item (init/dump drafts): never content. Same rule
 // filledItems applies to Alternatives/Invariants.
-const isTodoPlaceholder = (item) => /^TODO\b/i.test(String(item || '').trim());
+// The scaffold form is "TODO:" (or a bare "TODO"); real content that starts
+// with the word ("Todo list for a team") is not a placeholder.
+const isTodoPlaceholder = (item) => /^TODO(?::|$)/i.test(String(item || '').trim());
 
 // The hard errors validateBrief emits for TODO placeholders in Goal, flows,
 // Out of scope or distilled: a draft may fail check, but only on these.
@@ -386,7 +388,7 @@ export function validateBrief(content, options = {}) {
 // List items that carry content: init/dump scaffold TODO placeholders don't
 // count, and a sub-note under a TODO item does not make that item filled (the
 // top-level rule again — one place, extractTopLevelListItems).
-const filledItems = (text) => extractTopLevelListItems(text).filter((b) => !/^TODO\b/i.test(b));
+const filledItems = (text) => extractTopLevelListItems(text).filter((b) => !isTodoPlaceholder(b));
 
 const snip = (s, n = 40) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
@@ -503,7 +505,11 @@ export function scoreBrief(content) {
   else if (solidOosBullets === 1) scopeScore = 15;
 
   // 2. Rabbit-Hole Immunity (40 pts max)
-  const activeScope = scrubScope(`${meta.name} ${goal} ${flows}`);
+  // Top-level Goal and flow items only: an indented sub-note ("- Consider
+  // push notifications" under a Goal) is a note, as in check, not scope.
+  const activeScope = scrubScope(
+    [meta.name, ...sectionItems(goal, BULLET_LINE), ...sectionItems(flows, NUMBERED_LINE)].join('\n')
+  );
   const detectedRabbitHoles = [];
   const acknowledgedRabbitHoles = [];
   const mitigatedRabbitHoles = [];
@@ -1005,7 +1011,9 @@ export function collectBriefFiles(dirArg) {
 function briefRow(absPath, content) {
   const valid = validateBrief(content);
   const scored = valid.ok ? scoreBrief(content) : null;
-  const displayPath = relative(process.cwd(), absPath).split(/[\\/]+/).join('/');
+  // Only the platform separator becomes '/': on POSIX a backslash is part of
+  // a file name (ideas/team\\notes.md) and must round-trip into `check`.
+  const displayPath = relative(process.cwd(), absPath).split(sep).join('/');
   return {
     path: displayPath,
     name: valid.meta.name || basename(absPath, '.md'),
@@ -1038,6 +1046,9 @@ export function cmdList(args) {
   const briefs = [];
   for (const file of collectBriefFiles(dirArg)) {
     try {
+      // Regular files only (symlinks to one are followed): a FIFO or device
+      // named *.md would block readFileSync and hang the whole inbox.
+      if (!statSync(file).isFile()) continue;
       const content = readFileSync(file, 'utf8');
       if (!isBriefContent(content)) continue;
       briefs.push(briefRow(file, content));
@@ -1089,8 +1100,15 @@ export function resolveBriefOutput(outputPath) {
  * both pass an existence check. Returns an error message, or null once written.
  */
 function writeBriefNoClobber(path, content, force) {
+  // The parent directory is its own step: EEXIST here means a FILE sits where
+  // the folder should be, which --force cannot fix.
   try {
     mkdirSync(dirname(path), { recursive: true });
+  } catch (e) {
+    if (e.code === 'EEXIST' || e.code === 'ENOTDIR') return `cannot create folder ${dirname(path)}: a file with that name is in the way (rename it or choose another --output)`;
+    throw e;
+  }
+  try {
     writeFileSync(path, content, { encoding: 'utf8', flag: force ? 'w' : 'wx' });
     return null;
   } catch (e) {
@@ -1394,24 +1412,55 @@ export function introspectI2pTemplates(i2pInvocation) {
 /**
  * Move the source brief into the scaffolded project as <dir>/brief.md, so it
  * survives handoff checkable, scoreable and refinable — PROTOTYPE.md alone
- * has no frontmatter to check. The copy is verbatim (frontmatter included,
- * byte-identical) and <dir>/brief.md is never overwritten; if the copy cannot
- * be written the source stays exactly where it was, so the brief is never
- * lost. Returns { path, moved, reason } — path is where the brief lives now.
+ * has no frontmatter to check. The copy is the exact bytes that were
+ * validated and merged (`briefBytes`), never a re-read of the source.
+ *
+ * Publishing is staged: the bytes go to a temp file next to the destination,
+ * which is hard-linked into place only once fully written, so a failed write
+ * never leaves a partial brief.md. A link never replaces an existing file, so
+ * <dir>/brief.md is never overwritten. The source is removed only if it still
+ * holds the handed-off bytes; otherwise it stays, and so does any source we
+ * cannot delete. Returns { path, moved, reason } — path is where the
+ * handed-off brief lives now; reason is moved | copied | source-changed |
+ * exists | copy-failed.
  */
-function moveBriefIntoProject(targetDir, resolvedBrief) {
+function moveBriefIntoProject(targetDir, resolvedBrief, briefBytes) {
   const dest = join(targetDir, 'brief.md');
+  const tmp = join(targetDir, `.brief.md.${process.pid}.tmp`);
   try {
-    writeFileSync(dest, readFileSync(resolvedBrief), { flag: 'wx' });
-  } catch (e) {
-    return e.code === 'EEXIST'
-      ? { path: resolvedBrief, moved: false, reason: 'exists' }
-      : { path: resolvedBrief, moved: false, reason: 'copy-failed' };
-  }
-  try {
-    unlinkSync(resolvedBrief);
+    writeFileSync(tmp, briefBytes, { flag: 'wx' });
+    try {
+      linkSync(tmp, dest);
+    } catch (e) {
+      if (e.code === 'EEXIST') return { path: resolvedBrief, moved: false, reason: 'exists' };
+      // No hard links on this filesystem: an exclusive copy of the complete
+      // temp file, removed again if it fails part-way.
+      try {
+        copyFileSync(tmp, dest, fsConstants.COPYFILE_EXCL);
+      } catch (copyErr) {
+        if (copyErr.code === 'EEXIST') return { path: resolvedBrief, moved: false, reason: 'exists' };
+        try { unlinkSync(dest); } catch { /* nothing was created */ }
+        throw copyErr;
+      }
+    }
   } catch {
-    // The copy is in place; a stubborn source is kept, not a failure.
+    return { path: resolvedBrief, moved: false, reason: 'copy-failed' };
+  } finally {
+    try { unlinkSync(tmp); } catch { /* never created */ }
+  }
+  let current = null;
+  try {
+    current = readFileSync(resolvedBrief);
+  } catch {
+    // gone already: nothing left to remove
+  }
+  if (current && !current.equals(briefBytes)) return { path: dest, moved: false, reason: 'source-changed' };
+  if (current) {
+    try {
+      unlinkSync(resolvedBrief);
+    } catch {
+      return { path: dest, moved: false, reason: 'copied' };
+    }
   }
   return { path: dest, moved: true, reason: 'moved' };
 }
@@ -1421,6 +1470,8 @@ const briefOutcomeLine = (move, dir, briefPath) => {
   const dest = join(dir, 'brief.md');
   if (move.reason === 'exists') return `${dest} already exists — source brief left at ${briefPath}`;
   if (move.reason === 'copy-failed') return `could not copy to ${dest} — source brief left at ${briefPath}`;
+  if (move.reason === 'copied') return `${dest} (copied; could not remove the source, so ${briefPath} is still there too)`;
+  if (move.reason === 'source-changed') return `${dest} (the brief as handed off; ${briefPath} changed during handoff and was kept)`;
   return `${dest} (moved from ${briefPath})`;
 };
 
@@ -1486,7 +1537,10 @@ export function cmdHandoff(args) {
     return 1;
   }
 
-  const briefContent = readFileSync(resolvedBrief, 'utf8');
+  // Read once: these exact bytes are validated, merged and copied into the
+  // project, so <dir>/brief.md always matches PROTOTYPE.md.
+  const briefBytes = readFileSync(resolvedBrief);
+  const briefContent = briefBytes.toString('utf8');
 
   // i2p never scaffolds into a non-empty directory; say so before introspection
   // (which may run npx) or any i2p call, dry runs included, and name a fresh
@@ -1649,7 +1703,7 @@ export function cmdHandoff(args) {
 
     // The brief is MOVED into the project (verbatim, never overwritten), not
     // destroyed: <dir>/brief.md is what keeps it checkable after the merge.
-    const briefMove = moveBriefIntoProject(targetDir, resolvedBrief);
+    const briefMove = moveBriefIntoProject(targetDir, resolvedBrief, briefBytes);
 
     if (isJson) {
       console.log(JSON.stringify({
@@ -1661,6 +1715,7 @@ export function cmdHandoff(args) {
         name,
         prototype: targetPrototype,
         briefPath: briefMove.path,
+        briefOutcome: briefMove.reason,
         introspection: { source: 'pinned', reason: 'not-applied', templates: pinnedI2pTemplates },
       }, null, 2));
     } else {
@@ -1783,7 +1838,7 @@ export function cmdHandoff(args) {
 
   // Delete source brief only on full success — and only after a verbatim
   // copy landed in the project, so the brief is never lost.
-  const briefMove = moveBriefIntoProject(resolve(process.cwd(), dir), resolvedBrief);
+  const briefMove = moveBriefIntoProject(resolve(process.cwd(), dir), resolvedBrief, briefBytes);
 
   if (isJson) {
     const successPayload = {
@@ -1795,6 +1850,7 @@ export function cmdHandoff(args) {
       name,
       prototype: targetPrototype,
       briefPath: briefMove.path,
+      briefOutcome: briefMove.reason,
       introspection: introspectionPayload,
     };
     if (liveTemplateAcceptedNote) {
@@ -1860,9 +1916,12 @@ export function exportBrief(content, options = {}) {
     return key ? sections[key] : '';
   };
 
-  const goals = extractListItems(getSectionContent(/^Goal/i));
-  const flows = extractListItems(getSectionContent(/^(Core flows|Public API)/i));
-  const outOfScope = extractListItems(getSectionContent(/^Out of scope/i));
+  // Top-level items, as check counts them; an indented sub-note rides along
+  // on its parent instead of becoming a Goal, flow or cut of its own.
+  const withNotes = { withNotes: true };
+  const goals = extractTopLevelListItems(getSectionContent(/^Goal/i), BULLET_LINE, withNotes);
+  const flows = extractTopLevelListItems(getSectionContent(/^(Core flows|Public API)/i), NUMBERED_LINE, withNotes);
+  const outOfScope = extractTopLevelListItems(getSectionContent(/^Out of scope/i), BULLET_LINE, withNotes);
   const risks = extractListItems(getSectionContent(/^Risks/i));
   const notes = extractListItems(getSectionContent(/^Notes/i));
   const alternatives = filledItems(getSectionContent(/^Alternatives$/i));
@@ -2199,8 +2258,9 @@ const joinWrappedLines = (lines) => {
       flush();
       out.push('');
     } else if (LIST_ITEM_PREFIX.test(line)) {
+      // A list item starts a new buffer, so the lines that wrap it join it.
       flush();
-      out.push(line);
+      buf = line;
     } else {
       buf = buf ? `${buf} ${line}` : line;
     }
@@ -2323,12 +2383,24 @@ export function cmdDump(args) {
   }
 
   // De-noise: strip leading conversational filler and meta-commentary.
+  // Filler is stripped only where a sentence starts (first line of a
+  // paragraph, a list item, or a line after one ending in . ! ? :). A line
+  // that continues a hard-wrapped sentence keeps its first word, so
+  // "…formats such as\nlike JSON exports" keeps "like" in ## Source.
   const lines = content.split(/\r?\n/);
   const kept = [];
+  let prevLine = '';
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
       kept.push(''); // preserve blank lines for paragraph structure
+      prevLine = '';
+      continue;
+    }
+    const startsSentence = !prevLine || /[.!?:]["')\]]*$/.test(prevLine) || LIST_ITEM_PREFIX.test(trimmed);
+    prevLine = trimmed;
+    if (!startsSentence) {
+      kept.push(trimmed);
       continue;
     }
     const stripped = trimmed.replace(FILLER_PREFIX, '').trim();

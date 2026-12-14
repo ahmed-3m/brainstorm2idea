@@ -1418,23 +1418,27 @@ export function introspectI2pTemplates(i2pInvocation) {
  * Publishing is staged: the bytes go to a temp file next to the destination,
  * which is hard-linked into place only once fully written, so a failed write
  * never leaves a partial brief.md. A link never replaces an existing file, so
- * <dir>/brief.md is never overwritten. The source is removed only if it still
- * holds the handed-off bytes; otherwise it stays, and so does any source we
- * cannot delete. Returns { path, moved, reason } — path is where the
+ * <dir>/brief.md is never overwritten. Where hard links are unsupported the
+ * temp file is copied instead, and since a copy is not atomic the source is
+ * kept. The source is removed only if it still holds the handed-off bytes;
+ * otherwise it stays, and so does any source we cannot delete. Returns { path, moved, reason } — path is where the
  * handed-off brief lives now; reason is moved | copied | source-changed |
  * exists | copy-failed.
  */
 function moveBriefIntoProject(targetDir, resolvedBrief, briefBytes) {
   const dest = join(targetDir, 'brief.md');
   const tmp = join(targetDir, `.brief.md.${process.pid}.tmp`);
+  let linked = false;
   try {
     writeFileSync(tmp, briefBytes, { flag: 'wx' });
     try {
       linkSync(tmp, dest);
+      linked = true;
     } catch (e) {
       if (e.code === 'EEXIST') return { path: resolvedBrief, moved: false, reason: 'exists' };
       // No hard links on this filesystem: an exclusive copy of the complete
-      // temp file, removed again if it fails part-way.
+      // temp file, removed again if it fails part-way. A copy is not atomic,
+      // so the source is kept as well (see below).
       try {
         copyFileSync(tmp, dest, fsConstants.COPYFILE_EXCL);
       } catch (copyErr) {
@@ -1448,6 +1452,9 @@ function moveBriefIntoProject(targetDir, resolvedBrief, briefBytes) {
   } finally {
     try { unlinkSync(tmp); } catch { /* never created */ }
   }
+  // Without an atomic link the copy cannot be trusted to be whole, so the
+  // source stays as the canonical brief.
+  if (!linked) return { path: dest, moved: false, reason: 'copied' };
   let current = null;
   try {
     current = readFileSync(resolvedBrief);
@@ -1470,7 +1477,7 @@ const briefOutcomeLine = (move, dir, briefPath) => {
   const dest = join(dir, 'brief.md');
   if (move.reason === 'exists') return `${dest} already exists — source brief left at ${briefPath}`;
   if (move.reason === 'copy-failed') return `could not copy to ${dest} — source brief left at ${briefPath}`;
-  if (move.reason === 'copied') return `${dest} (copied; could not remove the source, so ${briefPath} is still there too)`;
+  if (move.reason === 'copied') return `${dest} (copied; the source ${briefPath} was kept too)`;
   if (move.reason === 'source-changed') return `${dest} (the brief as handed off; ${briefPath} changed during handoff and was kept)`;
   return `${dest} (moved from ${briefPath})`;
 };
@@ -2384,9 +2391,9 @@ export function cmdDump(args) {
 
   // De-noise: strip leading conversational filler and meta-commentary.
   // Filler is stripped only where a sentence starts (first line of a
-  // paragraph, a list item, or a line after one ending in . ! ? :). A line
-  // that continues a hard-wrapped sentence keeps its first word, so
-  // "…formats such as\nlike JSON exports" keeps "like" in ## Source.
+  // paragraph, a list item, or a line after one ending in . ! ? :). This
+  // de-noised text is only the fallback for `distilled`; ## Source quotes
+  // the original lines.
   const lines = content.split(/\r?\n/);
   const kept = [];
   let prevLine = '';
@@ -2461,14 +2468,18 @@ export function cmdDump(args) {
   if (templateGuess) {
     risksSection += `\n- ASSUMPTION: template "${templateGuess.template}" guessed from "${templateGuess.keyword}"; change it if wrong`;
   }
-  // Never lose input: the de-noised transcript rides along as a blockquote in
+  // Never lose input: the transcript rides along as a blockquote in
   // ## Source. It is a section the parser keeps to itself — check, score,
   // export and handoff read only their own headings, so it never counts as
   // Notes and never reaches the rabbit-hole, trust or smell matchers.
-  const sourceQuote = denoised
-    ? denoised
-        .split(/\r?\n/)
-        .map((l) => (l.trim() ? `> ${l}` : '>'))
+  // The quote keeps the original lines (only surrounding whitespace trimmed),
+  // never the filler-stripped ones: no line-start heuristic can tell a
+  // filler "like" from a wrapped "…exports:\nlike CSV", so none is applied.
+  const sourceText = rawLines.join('\n').trim();
+  const sourceQuote = sourceText
+    ? sourceText
+        .split('\n')
+        .map((l) => (l ? `> ${l}` : '>'))
         .join('\n')
     : '';
 

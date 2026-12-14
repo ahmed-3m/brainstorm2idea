@@ -2368,7 +2368,7 @@ describe('19. dump: transcript classification', () => {
       'Login with GitHub would be nice but not needed',
     ]);
 
-    // ## Source keeps the whole de-noised transcript as a blockquote
+    // ## Source keeps the whole original transcript as a blockquote
     assert.ok(sections.Source, '## Source parses as its own section');
     for (const fragment of [
       'I keep losing track of which of my side projects actually have users',
@@ -3746,6 +3746,13 @@ describe('PR #14 review fixes', () => {
     assert.equal(res.code, 0, res.all);
     assert.match(res.stdout, /^> like JSON exports and CSV\.$/m, 'the wrapped "like" survives in ## Source');
     assert.match(res.stdout, /^- I want a page that lists my books\.$/m, 'the wrapped list item is one Goal');
+
+    // ## Source quotes the original lines verbatim, even after a colon and
+    // even where a line opens with real filler.
+    const colon = runB2i(['dump', '-'], {}, 'Exports:\nlike CSV for reviews\n\num so I want a tool.\n');
+    assert.equal(colon.code, 0, colon.all);
+    assert.match(colon.stdout, /^> Exports:\n> like CSV for reviews$/m, 'the "like" after a colon survives in ## Source');
+    assert.match(colon.stdout, /^> um so I want a tool\.$/m, 'filler stays in the quoted original');
   });
 
   test('export attaches sub-notes to their parent instead of splitting them out', () => {
@@ -3806,7 +3813,7 @@ appendFileSync(resolve(process.cwd(), 'brief.md'), '\\n- edited during handoff\\
     try {
       const res = runB2i(['handoff', 'proj', '--target', 'raw', '--brief', 'locked/b.md'], {}, null, dir);
       assert.equal(res.code, 0, res.all);
-      assert.match(res.stdout, /copied; could not remove the source/);
+      assert.match(res.stdout, /copied; the source .* was kept too/);
       assert.ok(existsSync(join(inbox, 'b.md')));
     } finally {
       chmodSync(inbox, 0o755);

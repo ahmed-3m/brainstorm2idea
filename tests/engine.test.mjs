@@ -22,6 +22,7 @@ import {
   SPARK_CATALOG,
   projectSlug,
   describeNextStep,
+  shellArg,
   I2P_URL,
 } from '../skills/brainstorm2idea/scripts/brainstorm2idea.mjs';
 
@@ -3654,5 +3655,28 @@ describe('optional next step (idea2prototype is recommended, never required)', (
       assert.match(text, /never require/i, `${f} says the handoff is optional`);
       assert.match(text, /efficiency recommendations/i, `${f} asks for efficiency recommendations`);
     }
+  });
+});
+
+describe('next-step hints are copy-pasteable', () => {
+  test('shellArg leaves safe paths bare and quotes the rest', () => {
+    assert.equal(shellArg('ideas/a.md'), 'ideas/a.md');
+    assert.equal(shellArg('ideas/my idea.md'), '"ideas/my idea.md"');
+    assert.equal(shellArg('a"b$c.md'), '"a\\"b\\$c.md"');
+  });
+
+  test('a brief path with spaces stays one argument in the score and init hints', () => {
+    const brief = readFileSync(resolve(FIXTURES_DIR, 'valid-brief.md'), 'utf8');
+    assert.match(describeNextStep(brief, 'ideas/my idea.md')[0], /--brief "ideas\/my idea\.md"/);
+    const none = readFileSync(resolve(FIXTURES_DIR, 'none-template.md'), 'utf8');
+    assert.match(describeNextStep(none, 'my idea.md')[0], /b2i export "my idea\.md" --format prd/);
+  });
+
+  test('score - never points the hint at ./brief.md', () => {
+    const res = runB2i(['score', '-'], {}, readFileSync(resolve(FIXTURES_DIR, 'valid-brief.md'), 'utf8'));
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /save this brief to ideas\/recipe-box\.md, then b2i handoff \.\/recipe-box --brief ideas\/recipe-box\.md/);
+    const none = runB2i(['score', '-'], {}, readFileSync(resolve(FIXTURES_DIR, 'none-template.md'), 'utf8'));
+    assert.match(none.stdout, /save this brief to ideas\/[a-z0-9-]+\.md, then b2i export ideas\/[a-z0-9-]+\.md --format prd/);
   });
 });

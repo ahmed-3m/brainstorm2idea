@@ -109,7 +109,7 @@ When the user wants to hand off the brief to an external AI agent, project board
 3. If check fails, fix the named field, re-run, and output the verdict only.
 4. If score flags unmitigated rabbit holes (e.g. auth, billing, multi-tenancy in core flows), surface a 1-line advisory note suggesting to move them to `## Out of scope`.
 5. Give the refreshed Efficiency Recommendations (2–3 lines, one `(Recommended)`).
-6. **Recommend a next step — the user decides.** Once check passes, recommend [idea2prototype](https://github.com/ahmed-3m/idea2prototype) (`i2p`) in one or two lines: it turns this brief into a runnable project scaffold with `PROTOTYPE.md` and `AGENTS.md`, so the coding agent starts building the core flows without re-explaining the idea. It is a recommendation, never a requirement: offer the options (multiple-choice tool if available) and do only what the user picks:
+6. **Recommend a next step — the user decides.** Once check passes, recommend [idea2prototype](https://github.com/ahmed-3m/idea2prototype) (`i2p`) in one or two lines: it turns this brief into a runnable project scaffold with `PROTOTYPE.md` (plus `AGENTS.md` when the template ships one), so the coding agent starts building the core flows without re-explaining the idea. It is a recommendation, never a requirement: offer the options (multiple-choice tool if available) and do only what the user picks:
    - `(Recommended)` `b2i handoff ./<slug>` — scaffold via idea2prototype (Node/TS `web | api | cli | worker | library`)
    - `b2i handoff ./<slug> --target raw` — standalone `PROTOTYPE.md`, zero dependencies (Python, Go, Rust, custom stacks)
    - `b2i export --format prompt|issues|prd` — take the brief to another agent, board or doc

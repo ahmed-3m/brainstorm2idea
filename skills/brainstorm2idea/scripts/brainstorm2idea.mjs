@@ -935,16 +935,28 @@ export function projectSlug(name) {
     .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'prototype';
 }
 
+/** Quote a path for a copy-pasteable command: bare when it is shell-safe,
+ *  else double-quoted (one argument in sh, PowerShell and cmd alike). */
+export function shellArg(p) {
+  const str = String(p);
+  return /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(str) ? str : `"${str.replace(/(["$`])/g, '\\$1')}"`;
+}
+
 /** Optional next step after a passing score: a recommendation, never a requirement. */
 export function describeNextStep(content, briefPath) {
   const meta = validateBrief(content).meta;
-  const briefFlag = briefPath && briefPath !== '-' && resolve(process.cwd(), briefPath) !== resolve(process.cwd(), 'brief.md')
-    ? ` --brief ${briefPath}` : '';
+  const slug = projectSlug(meta.name);
+  // Scored from stdin: there is no file to point at, and ./brief.md may hold a
+  // different idea, so ask for the brief to be saved first and name that file.
+  const fromStdin = !briefPath || briefPath === '-';
+  const file = fromStdin ? `ideas/${slug}.md` : briefPath;
+  const save = fromStdin ? `save this brief to ${file}, then ` : '';
+  const isDefault = !fromStdin && resolve(process.cwd(), file) === resolve(process.cwd(), 'brief.md');
   if (meta.template === 'none') {
-    return [`${c.cyan('next (optional):')} b2i export${briefPath && briefPath !== '-' ? ` ${briefPath}` : ''} --format prd — or keep the brief as is.`];
+    return [`${c.cyan('next (optional):')} ${save}b2i export ${shellArg(file)} --format prd — or keep the brief as is.`];
   }
   return [
-    `${c.cyan('next (optional):')} b2i handoff ./${projectSlug(meta.name)}${briefFlag} — scaffold with idea2prototype (${I2P_URL})`,
+    `${c.cyan('next (optional):')} ${save}b2i handoff ./${slug}${isDefault ? '' : ` --brief ${shellArg(file)}`} — scaffold with idea2prototype (${I2P_URL})`,
     `  ${c.dim('or --target raw (zero-dep PROTOTYPE.md), b2i export, or keep the brief as is.')}`,
   ];
 }
@@ -2541,7 +2553,7 @@ ${judgmentScaffold(chosenTemplate)}`;
     console.log(`  1. Edit ${resolvedOut} to fill in the TODO sections`);
     console.log(`  2. b2i check ${resolvedOut}`);
     console.log(`  3. b2i score ${resolvedOut}`);
-    console.log(`  4. (optional) b2i handoff ./${projectSlug(heading)}${resolvedOut === resolve(process.cwd(), 'brief.md') ? '' : ` --brief ${outputPath}`} — scaffold with idea2prototype (${I2P_URL}), or keep the brief`);
+    console.log(`  4. (optional) b2i handoff ./${projectSlug(heading)}${resolvedOut === resolve(process.cwd(), 'brief.md') ? '' : ` --brief ${shellArg(outputPath)}`} — scaffold with idea2prototype (${I2P_URL}), or keep the brief`);
   }
 
   return 0;

@@ -3813,7 +3813,7 @@ appendFileSync(resolve(process.cwd(), 'brief.md'), '\\n- edited during handoff\\
     try {
       const res = runB2i(['handoff', 'proj', '--target', 'raw', '--brief', 'locked/b.md'], {}, null, dir);
       assert.equal(res.code, 0, res.all);
-      assert.match(res.stdout, /copied; the source .* was kept too/);
+      assert.match(res.stdout, /copied; could not remove the source/);
       assert.ok(existsSync(join(inbox, 'b.md')));
     } finally {
       chmodSync(inbox, 0o755);

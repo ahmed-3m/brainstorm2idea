@@ -3663,6 +3663,22 @@ describe('next-step hints are copy-pasteable', () => {
     assert.equal(shellArg('ideas/a.md'), 'ideas/a.md');
     assert.equal(shellArg('ideas/my idea.md'), '"ideas/my idea.md"');
     assert.equal(shellArg('a"b$c.md'), '"a\\"b\\$c.md"');
+    assert.equal(shellArg('ideas/my\\idea.md'), '"ideas/my\\idea.md"', 'a backslash is never left bare');
+  });
+
+  test('sh reads every shellArg output back as the original single argument', (t) => {
+    const probe = spawnSync('sh', ['-c', 'printf ok'], { encoding: 'utf8' });
+    if (probe.error || probe.stdout !== 'ok') return t.skip('no POSIX sh on this machine');
+    const paths = [
+      'ideas/a.md', 'ideas/my idea.md', 'ideas/my\\idea.md', 'C:\\x y\\b.md', 'ends\\', 'two\\\\slashes',
+      'a"b$c.md', 'tick`x.md', 'back\\"quote', 'back\\$dollar', "it's.md", 'semi;colon&amp.md',
+    ];
+    for (const p of paths) {
+      // The script goes in on stdin: a -c argument would first pass through
+      // Windows argv quoting, which rewrites backslash runs before sh sees them.
+      const res = spawnSync('sh', [], { encoding: 'utf8', input: `set -- ${shellArg(p)}; printf '%s\\n' "$#" "$1"\n` });
+      assert.equal(res.stdout, `1\n${p}\n`, `${JSON.stringify(p)} → ${shellArg(p)}`);
+    }
   });
 
   test('a brief path with spaces stays one argument in the score and init hints', () => {

@@ -936,10 +936,14 @@ export function projectSlug(name) {
 }
 
 /** Quote a path for a copy-pasteable command: bare when it is shell-safe,
- *  else double-quoted (one argument in sh, PowerShell and cmd alike). */
+ *  else double-quoted so sh reads it back unchanged (and PowerShell/cmd keep
+ *  it one argument). A backslash is never left bare; inside the quotes it is
+ *  doubled only where sh would treat it as an escape (before \ " $ ` or the
+ *  closing quote), so a Windows path like "C:\x y\b.md" stays readable. */
 export function shellArg(p) {
   const str = String(p);
-  return /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(str) ? str : `"${str.replace(/(["$`])/g, '\\$1')}"`;
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(str)) return str;
+  return `"${str.replace(/\\(?=[\\"$`]|$)/g, '\\\\').replace(/(["$`])/g, '\\$1')}"`;
 }
 
 /** Optional next step after a passing score: a recommendation, never a requirement. */

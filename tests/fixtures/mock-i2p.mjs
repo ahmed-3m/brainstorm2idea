@@ -6,6 +6,8 @@ const args = process.argv.slice(2);
 const command = args[0];
 
 if (command === 'list') {
+  // Lets a test assert whether b2i introspected at all (one line per call).
+  if (process.env.MOCK_I2P_LIST_LOG) writeFileSync(process.env.MOCK_I2P_LIST_LOG, 'list\n', { flag: 'a' });
   if (process.env.MOCK_I2P_MODE === 'garbage') {
     console.log('THIS IS NOT JSON GARBAGE');
     process.exit(0);
@@ -100,7 +102,10 @@ ${flowsHeader}
 `;
 
 writeFileSync(join(target, 'PROTOTYPE.md'), prototypeMd);
-writeFileSync(join(target, 'AGENTS.md'), '# AGENTS.md for ' + name + '\nRun npm run check.\n');
+// Real i2p templates differ: cli on 1.3.0 ships no AGENTS.md.
+if (process.env.MOCK_I2P_NO_AGENTS !== '1') {
+  writeFileSync(join(target, 'AGENTS.md'), '# AGENTS.md for ' + name + '\nRun npm run check.\n');
+}
 writeFileSync(join(target, '.idea2prototype.json'), JSON.stringify({ version: '0.9.1', template }, null, 2));
 
 console.log(`prototype ready: ${name} (${template} template, zero dependencies)`);

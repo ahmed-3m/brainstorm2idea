@@ -56,6 +56,16 @@ export function parseFrontmatter(content) {
   return { meta, body };
 }
 
+// Any list marker at the start of a (trimmed) line: - * + bullets or 1. / 1)
+// numbering. Shared by the item extractors.
+const LIST_MARKER = /^(?:[-*+]|\d+[.)])\s+/;
+
+// Section content normalization: leading blank lines and trailing whitespace
+// are stripped, but the first line's own indentation is kept. List nesting is
+// meaningful to the checks (a bullet indented under another is a sub-note of
+// it; a list indented as a whole is still one list), so it must survive.
+const normalizeSectionContent = (text) => text.replace(/^(?:[ \t]*\r?\n)+/, '').replace(/[ \t\r\n]+$/, '');
+
 export function parseSections(body) {
   const safeBody = String(body || '');
   const lines = safeBody.split(/\r?\n/);
@@ -93,7 +103,7 @@ export function parseSections(body) {
     const h2Match = line.match(/^##\s+(.+)$/);
     if (h2Match) {
       if (currentSection) {
-        sections[currentSection] = currentContent.join('\n').trim();
+        sections[currentSection] = normalizeSectionContent(currentContent.join('\n'));
       }
       currentSection = h2Match[1].trim().replace(/:\s*$/, '');
       const norm = currentSection.toLowerCase();
@@ -113,7 +123,7 @@ export function parseSections(body) {
   }
 
   if (currentSection) {
-    sections[currentSection] = currentContent.join('\n').trim();
+    sections[currentSection] = normalizeSectionContent(currentContent.join('\n'));
   }
 
   return { title, sections, duplicates };
@@ -126,9 +136,44 @@ export function extractListItems(text) {
     .map((l) => l.trim())
     // Same bullet set `check` accepts (- * +); anchored so prose like
     // "see step 2. below" is not mistaken for a numbered item.
-    .filter((l) => /^(?:[-*+]|\d+[.)])\s+/.test(l))
-    .map((l) => l.replace(/^(?:[-*+]|\d+[.)])\s+/, '').trim())
+    .filter((l) => LIST_MARKER.test(l))
+    .map((l) => l.replace(LIST_MARKER, '').trim())
     .filter(Boolean);
+}
+
+/**
+ * Top-level list items only. A list line indented deeper than the section's
+ * smallest indentation is a sub-note of the item above it, not an item of its
+ * own: humans nest clarifications under bullets, and those notes must never
+ * count toward a cap, a minimum, the TODO-placeholder gate, a thin-item check
+ * or a score. The top level is the SMALLEST indentation among the text's list
+ * lines, so a list indented as a whole (under a quote or a parent bullet)
+ * still works. An optional `marker` (e.g. a bullet-only or numbered-only
+ * pattern) restricts which top-level lines are items, mirroring how
+ * `sectionItems` reads Goal, flows and Out of scope.
+ */
+export function extractTopLevelListItems(text, marker) {
+  if (!text) return [];
+  const rows = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const body = line.trimStart();
+    const indent = line.length - body.length;
+    if (LIST_MARKER.test(body)) rows.push({ body, indent });
+  }
+  if (rows.length === 0) return [];
+  const top = Math.min(...rows.map((r) => r.indent));
+  const items = [];
+  for (const { body, indent } of rows) {
+    // Deeper-indented bullets and numbered lines are sub-notes of the item
+    // above them: ignored by counting, never errors.
+    if (indent > top) continue;
+    // With a marker, only that kind of top-level line is an item (Goal
+    // bullets, flow numbers); the other kind stays non-content, as before.
+    if (marker && !marker.test(body)) continue;
+    const item = body.replace(marker || LIST_MARKER, '').trim();
+    if (item) items.push(item);
+  }
+  return items;
 }
 
 export function readBriefFile(path) {

@@ -355,10 +355,13 @@ describe('Marketplace-readiness regressions', () => {
     assert.equal(JSON.parse(json.stdout).ok, false, '--json still emits parseable JSON');
   });
 
-  test('--output into a missing parent directory fails cleanly', () => {
-    const res = runB2i(['dump', '-', '--output', join(TMP_DIR, 'nope', 'brief.md')], 'um so a todo app');
-    assert.equal(res.code, 1);
-    assert.match(res.all, /FAIL[\s\S]*no such file or directory/);
+  test('--output into a missing parent directory creates it instead of failing', () => {
+    // Since the ideas inbox: init, dump and spark create missing parents so
+    // `--output ideas/<name>.md` works in a fresh folder.
+    const target = join(TMP_DIR, 'nope', 'nested', 'brief.md');
+    const res = runB2i(['dump', '-', '--output', target], 'um so a todo app');
+    assert.equal(res.code, 0, res.all);
+    assert.ok(existsSync(target), 'the parent directory chain was created');
     assert.doesNotMatch(res.all, NO_STACK);
   });
 
